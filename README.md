@@ -1,5 +1,7 @@
 # phantasy-star-nova-macOS-arm64
 
+![img](screenie.png) 
+
 A research project that statically recompiles the PS Vita game *Phantasy Star Nova* (PCSG00351, v1.05)
 into a native **arm64 macOS** executable rendering through **Vulkan** (MoltenVK).
 
