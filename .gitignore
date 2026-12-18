@@ -1,0 +1,43 @@
+# Game data: never commit it, wherever it ends up. Supply your own dump in rom/.
+rom
+*.self
+*.suprx
+*.sprx
+*.skprx
+*.cpk
+*.elf
+eboot.bin
+param.sfo
+*.vpk
+
+# Generated output (extracted ELFs, indexes, savedata, logs, lifted C, binaries, dumps)
+out/
+build/
+
+# Debug dumps written by NOVA_* switches outside out/ and build/
+*.wav
+*.ppm
+*.pam
+*.gxp
+*.spv
+*.log
+
+# Third-party sources fetched by third_party/fetch_deps.sh
+third_party/glslang/
+third_party/fmt/
+third_party/_dl/
+
+# Python
+venv
+.venv/
+__pycache__/
+*.pyc
+
+# OS and editors
+.DS_Store
+.vscode/
+.idea/
+*.swp
+
+# Assistant instructions (local only)
+CLAUDE.md
