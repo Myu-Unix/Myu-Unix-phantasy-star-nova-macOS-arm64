@@ -2,7 +2,9 @@
 #pragma once
 #include <stdint.h>
 typedef struct {
-    uint32_t buttons;                 /* SCE_CTRL_* bits */
+    uint32_t buttons;                 /* SCE_CTRL_* bits, as a handheld Vita reports them (L/R = 0x100/0x200) */
+    uint32_t ext;                     /* a PS TV pad's extra buttons, in sceCtrlReadBufferPositive2's bits:
+                                         0x100 L2, 0x200 R2, 0x2 L3, 0x4 R3 (that read moves L/R to 0x400/0x800) */
     uint8_t  lx, ly, rx, ry;          /* 0..255, 128 = centre */
     int      ntouch;                  /* front panel */
     struct { uint16_t x, y; uint8_t id; } touch[6];   /* panel units: 0..1919 × 0..1087 */

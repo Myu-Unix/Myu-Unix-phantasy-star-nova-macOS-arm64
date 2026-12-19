@@ -52,6 +52,9 @@ logs in `out/logs/`.
 
 **Controls:** arrows = d-pad, Z cross, X circle, A square, S triangle, Q/W = L/R, Enter start,
 Backspace select, mouse = front touch panel; gamepads work through SDL3.
+The PS TV's extra buttons are E/R = L2/R2 and C/V = L3/R3 (on a gamepad: the triggers and the stick clicks).
+In the game, L2 moves the item cursor down the Subpalette, R2 uses the item under it, L3 switches the radar
+and R3 the view.
 F3 opens the settings menu (FPS overlay, internal resolution, frame rate, filtering, volume, fullscreen and more;
 Save keeps them in `out/settings.env`),
 Cmd+F toggles fullscreen.

@@ -10,6 +10,8 @@
  *
  * Keys: arrows = d-pad, Z = cross, X = circle, A = square, S = triangle, Q/W = L/R, Enter = start,
  * Backspace = select; left stick = WASD-free (gamepad only); mouse button = front touch.
+ * PS TV extras (InputState.ext, only seen by sceCtrlReadBufferPositive2): E/R = L2/R2, C/V = L3/R3; on a gamepad the
+ * triggers and the stick clicks. In Nova: L2 steps the item cursor, R2 uses the item, L3 radar, R3 view (RESEARCH.md §43).
  * The overlay is compact (game FPS) / detailed (GXM scenes/s, presenter FPS, rendering path) / hidden, chosen in the
  * settings menu; NOVA_OVERLAY=0 starts it hidden, NOVA_OVERLAY=2 detailed. The menu also switches the internal
  * resolution from the next GXM scene on, so the presenter always runs on the backend's device when it can.
@@ -91,6 +93,7 @@ static void utf8_push(const char *s) {          /* SDL_EVENT_TEXT_INPUT → code
  * Comma-separated steps, timed in vblanks (60 Hz):
  *   <vb>:<button>[:<frames>]          hold a button (default 6 frames). Buttons: up down left right l r
  *                                     triangle circle cross square start select
+ *                                     l2 r2 l3 r3 (PS TV extras, seen only by sceCtrlReadBufferPositive2)
  *   <from>-<to>/<period>:<button>     press it for 6 frames every <period> vblanks in [from, to)
  *   <vb>:text=<chars>                 type text into an open SceIme; <vb>:enter / <vb>:escape
  *   sticks: lup ldown lleft lright rup rdown rleft rright (pushed fully, like a button: <vb>:lup:120)
@@ -111,7 +114,9 @@ static uint32_t script_button(const char *b) {
         { "l", 0x100 }, { "r", 0x200 }, { "triangle", 0x1000 }, { "circle", 0x2000 }, { "cross", 0x4000 }, { "square", 0x8000 },
         /* analog sticks pushed fully (pseudo-buttons, turned into lx/ly/rx/ry by script_apply) */
         { "lup", 1u << 24 }, { "ldown", 1u << 25 }, { "lleft", 1u << 26 }, { "lright", 1u << 27 },
-        { "rup", 1u << 28 }, { "rdown", 1u << 29 }, { "rleft", 1u << 30 }, { "rright", 1u << 31 } };
+        { "rup", 1u << 28 }, { "rdown", 1u << 29 }, { "rleft", 1u << 30 }, { "rright", 1u << 31 },
+        /* PS TV extras (pseudo-buttons, turned into InputState.ext by script_apply) */
+        { "l2", 1u << 16 }, { "r2", 1u << 17 }, { "l3", 1u << 18 }, { "r3", 1u << 19 } };
     for (size_t i = 0; i < sizeof m / sizeof *m; i++) if (!strcmp(b, m[i].n)) return m[i].bit;
     rt_log("NOVA_INPUT: unknown button '%s'", b);
     return 0;
@@ -170,6 +175,9 @@ static void script_apply(InputState *s) {
             s->buttons |= st->bits;
         }
     }
+    uint32_t x = s->buttons >> 16 & 0xF;         /* PS TV extra pseudo-buttons */
+    if (x) s->ext |= (x & 1 ? 0x100 : 0) | (x & 2 ? 0x200 : 0) | (x & 4 ? 0x2 : 0) | (x & 8 ? 0x4 : 0);
+    s->buttons &= ~0x000F0000u;
     uint32_t a = s->buttons >> 24;               /* stick pseudo-buttons */
     if (a) {
         if (a & 1) s->ly = 0;
@@ -556,7 +564,7 @@ static int present_frame(void) {
 
 /* ------------------------------------------------------------------ input */
 static SDL_Gamepad *pad;
-static uint32_t key_buttons(void) {
+static uint32_t key_buttons(uint32_t *ext) {
     const bool *k = SDL_GetKeyboardState(0);
     static const struct { SDL_Scancode sc; uint32_t bit; } map[] = {
         { SDL_SCANCODE_UP, 0x10 }, { SDL_SCANCODE_RIGHT, 0x20 }, { SDL_SCANCODE_DOWN, 0x40 }, { SDL_SCANCODE_LEFT, 0x80 },
@@ -564,14 +572,19 @@ static uint32_t key_buttons(void) {
         { SDL_SCANCODE_Z, 0x4000 }, { SDL_SCANCODE_A, 0x8000 }, { SDL_SCANCODE_RETURN, 0x8 }, { SDL_SCANCODE_BACKSPACE, 0x1 } };
     uint32_t b = 0;
     for (size_t i = 0; i < sizeof map / sizeof *map; i++) if (k[map[i].sc]) b |= map[i].bit;
+    static const struct { SDL_Scancode sc; uint32_t bit; } xmap[] = {   /* PS TV extras: L2, R2, L3, R3 */
+        { SDL_SCANCODE_E, 0x100 }, { SDL_SCANCODE_R, 0x200 }, { SDL_SCANCODE_C, 0x2 }, { SDL_SCANCODE_V, 0x4 } };
+    *ext = 0;
+    for (size_t i = 0; i < sizeof xmap / sizeof *xmap; i++) if (k[xmap[i].sc]) *ext |= xmap[i].bit;
     return b;
 }
 static uint8_t axis(Sint16 v) { return (uint8_t)((v + 32768) >> 8); }
 static void update_input(void) {
     InputState s = { .lx = 128, .ly = 128, .rx = 128, .ry = 128 };
-    s.buttons = menu_wants_keyboard() ? 0 : key_buttons();
+    s.buttons = menu_wants_keyboard() ? 0 : key_buttons(&s.ext);
+    if (menu_wants_keyboard()) s.ext = 0;
     pthread_mutex_lock(&in_m);                   /* typing a name must not press Z/X/A/S/Enter... */
-    if (TX.kb_mute) { if (!TX.want && !s.buttons) TX.kb_mute = 0; s.buttons = 0; }
+    if (TX.kb_mute) { if (!TX.want && !s.buttons && !s.ext) TX.kb_mute = 0; s.buttons = 0; s.ext = 0; }
     pthread_mutex_unlock(&in_m);
     if (pad) {
         static const struct { SDL_GamepadButton b; uint32_t bit; } map[] = {
@@ -580,6 +593,15 @@ static void update_input(void) {
             { SDL_GAMEPAD_BUTTON_NORTH, 0x1000 }, { SDL_GAMEPAD_BUTTON_EAST, 0x2000 }, { SDL_GAMEPAD_BUTTON_SOUTH, 0x4000 },
             { SDL_GAMEPAD_BUTTON_WEST, 0x8000 }, { SDL_GAMEPAD_BUTTON_START, 0x8 }, { SDL_GAMEPAD_BUTTON_BACK, 0x1 } };
         for (size_t i = 0; i < sizeof map / sizeof *map; i++) if (SDL_GetGamepadButton(pad, map[i].b)) s.buttons |= map[i].bit;
+        /* PS TV extras: the triggers are L2/R2 (pressed past half, released below a quarter), the stick clicks L3/R3 */
+        static int trig[2];
+        for (int t = 0; t < 2; t++) {
+            Sint16 v = SDL_GetGamepadAxis(pad, t ? SDL_GAMEPAD_AXIS_RIGHT_TRIGGER : SDL_GAMEPAD_AXIS_LEFT_TRIGGER);
+            trig[t] = trig[t] ? v > 8192 : v > 16384;
+            if (trig[t]) s.ext |= t ? 0x200 : 0x100;
+        }
+        if (SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_LEFT_STICK)) s.ext |= 0x2;
+        if (SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_RIGHT_STICK)) s.ext |= 0x4;
         s.lx = axis(SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTX)); s.ly = axis(SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTY));
         s.rx = axis(SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHTX)); s.ry = axis(SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHTY));
     }

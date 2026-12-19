@@ -65,18 +65,24 @@ HLE(74724147, sceSystemGestureGetTouchEventByIndex) { RET(0x80110801u); }
 
 /* ------------------------------------------------------------------ SceCtrl */
 HLE(a497b150, sceCtrlSetSamplingMode) { RET(0); }
-static void ctrl_fill(uint32_t p, int n) {
+/* The "2" reads use the PS TV's button set: L1/R1 are 0x400/0x800, and 0x100/0x200 are L2/R2, with L3/R3 at 0x2/0x4.
+ * Nova reads it in fn_815920de as its PS TV control (L2 steps the Subpalette item cursor, R2 uses the slot under it,
+ * L3 the radar, R3 the view); answering it with L/R as 0x100/0x200 made every L also step the cursor and every R
+ * also use an item (RESEARCH.md §43). */
+static void ctrl_fill(uint32_t p, int n, int two) {
     InputState in; input_get(&in);
+    uint32_t b = in.buttons;
+    if (two) b = (b & ~0x306u) | (b & 0x100 ? 0x400 : 0) | (b & 0x200 ? 0x800 : 0) | (in.ext & 0x306);
     for (int i = 0; i < n; i++, p += 0x20) {
         memset(g_mem + p, 0, 0x20);
         st64(p, rt_time_us());
-        st32(p + 8, in.buttons);
+        st32(p + 8, b);
         g_mem[p + 12] = in.lx; g_mem[p + 13] = in.ly; g_mem[p + 14] = in.rx; g_mem[p + 15] = in.ry;
     }
 }
 /* int sceCtrlPeekBufferPositive(port, SceCtrlData *data, count) */
-HLE(a9c3ced6, sceCtrlPeekBufferPositive) { int n = (int)A(2) > 0 ? (int)A(2) : 1; ctrl_fill(A(1), n); RET(n); }
-HLE(c4226a3e, sceCtrlReadBufferPositive2) { int n = (int)A(2) > 0 ? (int)A(2) : 1; ctrl_fill(A(1), n); RET(n); }
+HLE(a9c3ced6, sceCtrlPeekBufferPositive) { int n = (int)A(2) > 0 ? (int)A(2) : 1; ctrl_fill(A(1), n, 0); RET(n); }
+HLE(c4226a3e, sceCtrlReadBufferPositive2) { int n = (int)A(2) > 0 ? (int)A(2) : 1; ctrl_fill(A(1), n, 1); RET(n); }
 
 /* ------------------------------------------------------------------ SceTouch (front 1920×1088, back 1920×890) */
 HLE(1b9c5d14, sceTouchSetSamplingState) { RET(0); }

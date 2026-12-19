@@ -60,6 +60,8 @@
 #
 # Controls: arrows = d-pad, Z cross, X circle, A square, S triangle, Q/W = L/R, Enter start,
 #           Backspace select, mouse = front touch panel; gamepads work through SDL3.
+#           PS TV extras: E/R = L2/R2, C/V = L3/R3 (gamepad: triggers, stick clicks). L2 item cursor, R2 use item,
+#           L3 radar, R3 view.
 #           F3 settings menu (overlay, internal resolution and the rest), Cmd+F fullscreen.
 #           While the game's keyboard (SceIme) is open, keys type text instead: Enter = OK, Esc = close.
 set -e
