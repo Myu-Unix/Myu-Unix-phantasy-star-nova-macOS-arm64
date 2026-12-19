@@ -35,6 +35,7 @@
 #   NOVA_GXM_MSAA=0     map a 4X MSAA render target 1:1 onto its sample-sized surface (the old, wrong particle placement; RESEARCH.md §34)
 #   NOVA_GXM_ASYNC=0    synchronous scenes (wait for the GPU at every EndScene); default 3 scenes in flight (RESEARCH.md §32)
 #   NOVA_PERF=1         log the game FPS and where the GXM scene thread's time goes, every 5 s
+#   NOVA_ANISO=0        no anisotropic filtering (default 16x; 2/4/8 cap it; RESEARCH.md §39)
 #   NOVA_FPS=30         the game's own 30 fps cap (default here: 60, RESEARCH.md §30)
 #   NOVA_LANG=original  the copy's own text; default: the English overlay in out/lang/en/ when built (tools/localize_en.sh, RESEARCH.md §38)
 #   NOVA_GXM_SRGB=0     ignore the textures' gamma (sRGB) modes (default: sampled as sRGB, RESEARCH.md §22)

@@ -285,7 +285,7 @@ Details are in [`docs/RECOMPILER.md`](docs/RECOMPILER.md). The code is in `recom
 - ~~Savedata is not persisted~~: done (§18). Saving after character creation and CONTINUE both work.
 - ~~Thread event handlers are accepted but never called~~: done (2026-12-18, `hle_kernel.c`). SceLibc registers one handler at init, `SceLibcLdTlsDestructTCB` (libc 0x81008864, linked at 0xe0008864): thread 0x10027 (every thread of the process), mask 8 (EXIT), common 0. It ignores its arguments, reads the exiting thread's TLS slot 0x8c (an array of per-thread blocks with a count) and frees each block and the array through libc's free hook, so it must run *on* the exiting thread. Handlers are now kept in a table and called on the guest thread with `(type, uid, status, common)`: EXIT after the entry returns or on `sceKernelExitThread`/`ExitDeleteThread`, before waiters see the thread finished; START before the entry (no handler uses it). The main thread and runtime-owned host threads (SceAvPlayer, display queue) do not fire events. Checked headless (CONTINUE → base, 90 s): 10 exits (Aska workers, MovieAudioThread) ran the handler, no error, base frame normal.
 - ~~Random heap corruption / use-after-free crashes (Aska thread entry, TaskSystem callback dispatcher)~~: the eboot's TLS block was not initialised from its template (§19).
-- ~~Graphics: colour surface format 0x80800000 drawn as U8U8U8U8_ABGR, no depth force-load, white boxes/quads in the tutorial~~: fixed or implemented (§28). Still open there: depth force-load unverified, tiled colour surfaces, PVRTC on real data, patch 3.
+- ~~Graphics: colour surface format 0x80800000 drawn as U8U8U8U8_ABGR, no depth force-load, white boxes/quads in the tutorial~~: fixed or implemented (§28). The visible problems there no longer appear in play, field included (user report, 2026-12-19). Never confirmed in isolation: depth force-load, tiled colour surfaces, PVRTC on real data, patch 3.
 
 - Control-flow audit (§25): done for eboot, libc and libfios2 (2026-12-17); the `addw pc` alignment fixed and setjmp/longjmp exercised in game. Still open from §20: the zeroed rodata vtable (430 s); `protect_text` (on by default, all of segment 0 incl. rodata) will name the writer in the next log that reaches it.
 - Scalar FPSCR mode on real hardware: FZ/DN at thread start (see RECOMPILER.md, limitation 2).
@@ -686,7 +686,7 @@ So no other §24-class sp imbalance exists in any lifted module.
 
 ## 26. Debug overlay (F1) (2026-12-16)
 
-`present.c` draws an overlay in the top-left corner. F1 cycles it through compact (one line: game FPS / target and internal resolution; the default), detailed (the 4 lines below) and hidden; `NOVA_OVERLAY=0` starts it hidden, `NOVA_OVERLAY=2` detailed. Glyphs are 1 guest pixel per font pixel (6x9 cells at 960x544, times the internal resolution; it was 2 until 2026-12-18, which covered too much of the screen). It is drawn on the CPU into the presenter's staging copy of the frame, never into guest memory, before the upload, so it scales with the picture. The font is a built-in 5x7 bitmap, upper case only.
+`present.c` draws an overlay in the top-left corner. F1 cycles it through compact (one line: game FPS / target and internal resolution; the default), detailed (the 4 lines below) and hidden; `NOVA_OVERLAY=0` starts it hidden, `NOVA_OVERLAY=2` detailed. Glyphs are 2 guest pixels per font pixel (12x18 cells at 960x544, times the internal resolution; it was 1 from 2026-12-18 to 2026-12-19, back to 2 for readability). The compact line ends in a small grey `PRESS F1` hint at half the glyph scale, on the line's baseline, so the menu can be found. It is drawn on the CPU into the presenter's staging copy of the frame, never into guest memory, before the upload, so it scales with the picture. The font is a built-in 5x7 bitmap, upper case only.
 - **FPS**: the game's frame rate, as `sceDisplaySetFrameBuf` calls per second (`display_flip_count()`), sampled every 0.5 s, and the frame-rate target in force (`display_fps_target()`: the timing object's `+0xCC`, §30). Next to it: GXM scenes per second (`sceGxmEndScene`, `gxm_scene_count()`).
 - **Rendering path**: from `gxm_backend_describe()`. Either the Vulkan backend with deferred or immediate draws, sRGB textures on or off and the surface cache on or off (`NOVA_GXM_DEFER`, `NOVA_GXM_SRGB`, `NOVA_GXM_SURFCACHE`, §27), or the null backend (`NOVA_GXM_BACKEND=0`, or no Vulkan device).
 - **Present**: the presentation path (framebuffer copy + Vulkan blit), the guest framebuffer size, the swapchain size and the presenter's rate.
@@ -752,7 +752,9 @@ Done by a subagent and spot-checked here (popup frames before/after). Files: `gx
 
 **Debug additions (`gxm_vk.cpp`):** `NOVA_GXM_VB=from-to` limits `NOVA_GXM_DEBUG` to a vblank window and dumps every scene's surface (`build/scene_vb<vb>_<scene>_<addr>.pam`, U8 targets as grey) and every bound texture's levels (`build/tex_<addr>_<fmt>_<w>x<h>_l<n>.pam`). The draw log lists bound fragment textures and stencil state; the periodic scene line counts mask draws and force-load/store scenes; the first mask-update draw is logged.
 
-**Open:** depth force-load verification (a windowed run into the field) and DF32M load/store to guest memory if anything reads depth; tiled colour surfaces; PVRTC on real data (field, ~410 s); mask-update programs (unused so far); patch 3 needs a field/CAST shader dump.
+**Update (2026-12-19, user report):** the user played through the field and saw none of the rendering problems listed here. So nothing open below is known to show up in play. None of them was confirmed on its own (no log or dump was taken).
+
+**Open (not confirmed on their own):** depth force-load verification (a windowed run into the field) and DF32M load/store to guest memory if anything reads depth; tiled colour surfaces; PVRTC on real data (field, ~410 s); mask-update programs (unused so far); patch 3 needs a field/CAST shader dump.
 
 ## 29. Movies: SceAvPlayer on FFmpeg, YUV420 textures (2026-12-17)
 
@@ -918,7 +920,7 @@ In the fixed frames the dust puff sits behind the sword as it should. Every effe
 - The first box draw of scene 3 inherits the particle scene's 480×272 viewport (it is drawn before the game sets the full one), so it maps to the top-left quarter. It changes no pixel here. It is probably the same on hardware.
 - Real MSAA (`ms` samples, resolve) is not modelled. A 2X target over a non-downscaled surface would get factors from the size ratio. The game has not been seen to use one.
 
-## 35. Shadow streaks while walking: the shadow-map border lines at 2x (2026-12-18, fix untested in the plaza)
+## 35. Shadow streaks while walking: the shadow-map border lines at 2x (2026-12-18, fixed; confirmed in the plaza 2026-12-19)
 
 **Symptom (user screen recording, 2x, central plaza):** while walking, long thin dark bands run from the player's feet shadow across the ground to the horizon (and sometimes towards the camera). They come and go from one frame to the next. They look like two parallel lines (the legs) and a wider band.
 
@@ -929,7 +931,7 @@ In the fixed frames the dust puff sits behind the sword as it should. Every effe
 
 **Fix (`gxm_vk.cpp`, draw recording).** Metal has no wide lines (`wideLines` is unsupported in MoltenVK). So at S > 1 a LINE_LIST draw without blending or stencil test is recorded S×S times, with the viewport shifted by `i − (S−1)/2`, `j − (S−1)/2` image pixels, and covers the whole guest pixel. `NOVA_GXM_WIDE_LINES=0` turns this off. Lines are rare (this one draw per frame was the only one in the base window logged), so the cost is nil.
 
-**Checked:** it builds, and a headless 2x run into the base shows no Vulkan errors with the scene and character shadows as before. **Not checked:** the plaza itself (hard to reach by script). The user should compare walking there with `NOVA_GXM_WIDE_LINES=0` and without it, and if useful at 1x (F2). Points (`POINT_LIST`) are not widened. A blended or stencilled line draw at S > 1 is still 1 image pixel wide.
+**Checked:** it builds, and a headless 2x run into the base shows no Vulkan errors with the scene and character shadows as before. **Confirmed by the user (2026-12-19):** walking in the central plaza no longer shows the streaks. Points (`POINT_LIST`) are not widened. A blended or stencilled line draw at S > 1 is still 1 image pixel wide.
 
 ## 36. SceJpeg, and no more stubs or lenient skips by default (2026-12-18)
 
@@ -1014,3 +1016,13 @@ the base HUD (area name "Delta Valiant Exploration Base", "Storage", NPC names) 
 save loads into the base (frame 3700). Not yet checked: dialogue boxes, menus deep in the game, and the screens the
 missing UI texture affects.
 
+
+## 39. Anisotropic filtering, on by default (2026-12-19)
+
+`gxm_vk.cpp`: the device enables `samplerAnisotropy` when the GPU has it (MoltenVK on M1: max 16), and `sampler_for` sets `maxAnisotropy` on every sampler whose min filter is linear. Point-sampled textures (exact-texel lookups) are left alone; screen-aligned reads (bloom chain, composite, 2D/HUD) have an isotropic footprint, so it changes nothing there. `NOVA_ANISO=0` (or 1) turns it off, 2/4/8 cap it; the level is logged at boot (`gxm_vk: anisotropic filtering on (16x)`).
+
+**Checked** (headless, 2x, save `lily_Lv5`, `NOVA_INPUT=2600:start,2700:start,3000:circle,3500:circle,3600:lup:300`, `NOVA_FBDUMP=3450,3800,4100`, off vs 16x, run one after the other):
+- Picture: ground and stone stairs seen at a low angle in the base keep their texture detail into the distance instead of blurring; HUD, name labels, bloom and characters look the same. No Vulkan errors.
+- Cost: none measurable. Base, 60 fps target, `NOVA_PERF=1`: off 58.6–59.4 fps, GPU wait 226–228 ms/s; 16x 56.1–58.3 fps, GPU wait 199–227 ms/s (run-to-run noise is of that order).
+- At `NOVA_SCALE=4`, same walk: off 54.7–55.7 fps, GPU wait 264–275 ms/s; 16x 54.6–57.7 fps (one 46.4 window), GPU wait 239–312 ms/s. At most ~10% more GPU time, and the frame rate holds. (4x itself now runs at ~55 fps headless on the M1, against ~20 before async scenes, §31.)
+- Not checked: the field, fights, character creation, movies (YUV textures use linear filtering but are screen-aligned).

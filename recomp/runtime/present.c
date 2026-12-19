@@ -340,7 +340,7 @@ static void barrier(VkImage img, VkImageLayout from, VkImageLayout to, VkAccessF
 
 /* ------------------------------------------------------------------ overlay (F1)
  * Drawn on the CPU into the staging copy of the frame (not guest memory), so it scales with the picture and
- * needs no pipeline. 5x7 glyphs, upper case only (lower case is drawn as upper case); bit 4 = left column. */
+ * needs no pipeline. The compact line ends in a small "Press F1" hint. 5x7 glyphs, upper case only (lower case is drawn as upper case); bit 4 = left column. */
 static const uint8_t font5x7[128][7] = {
     ['0'] = { 0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E }, ['1'] = { 0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E },
     ['2'] = { 0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F }, ['3'] = { 0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E },
@@ -366,7 +366,8 @@ static const uint8_t font5x7[128][7] = {
     ['%'] = { 0x18, 0x19, 0x02, 0x04, 0x08, 0x13, 0x03 }, ['='] = { 0, 0, 0x1F, 0, 0x1F, 0, 0 }, ['_'] = { 0, 0, 0, 0, 0, 0, 0x1F },
     ['<'] = { 0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02 }, ['>'] = { 0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08 },
 };
-#define OV_SCALE 1                              /* in guest pixels: 960x544 → 6x9 cells (times the internal resolution) */
+#define OV_SCALE 2                              /* in guest pixels: 960x544 → 12x18 cells (times the internal resolution) */
+#define OV_HINT "Press F1"                     /* after the compact line, at half scale, so the menu can be found */
 #define OV_LINES 4
 static struct {
     int on;                                     /* 0 hidden, 1 compact (FPS line only), 2 detailed */
@@ -386,8 +387,8 @@ static void overlay_update(uint64_t presented, uint32_t fbw, uint32_t fbh) {
         OV.present_fps = (float)((presented - OV.frames) / dt);
         OV.t_us = now; OV.flips = flips; OV.scenes = scenes; OV.frames = presented;
     }
-    if (OV.on == 1) {                           /* compact: one short line */
-        snprintf(OV.line[0], sizeof OV.line[0], "FPS %.1f/%u  %ux", OV.game_fps, display_fps_target(), gxm_vk_scale());
+    if (OV.on == 1) {                           /* compact: one short line (+ OV_HINT, drawn by overlay_draw) */
+        snprintf(OV.line[0], sizeof OV.line[0], "FPS %.1f/%u  %ux ", OV.game_fps, display_fps_target(), gxm_vk_scale());
         OV.n = 1;
         return;
     }
@@ -406,12 +407,32 @@ static void overlay_box(int sc, int *bw_out, int *bh_out) {
     const int cw = 6 * sc, ch = 9 * sc, pad = 2 * sc;
     int bw = 0;
     for (int l = 0; l < OV.n; l++) { int n = (int)strlen(OV.line[l]) * cw; if (n > bw) bw = n; }
+    if (OV.on == 1) bw += (int)strlen(OV_HINT) * 6 * (sc > 1 ? sc / 2 : 1);
     *bw_out = bw + 2 * pad; *bh_out = OV.n * ch + 2 * pad;
+}
+
+/* draw text at (ox, oy), glyph scale sc, clipped to x1 x y1; returns the x after it */
+static int overlay_text(uint8_t *px, uint32_t w, int x1, int y1, int ox, int oy, const char *s, int sc, const uint8_t col[3]) {
+    for (; *s; s++, ox += 6 * sc) {
+        const uint8_t *g = font5x7[toupper((unsigned char)*s) & 0x7F];
+        for (int r = 0; r < 7; r++)
+            for (int b = 0; b < 5; b++) {
+                if (!(g[r] & (0x10 >> b))) continue;
+                for (int dy = 0; dy < sc; dy++)
+                    for (int dx = 0; dx < sc; dx++) {
+                        int x = ox + b * sc + dx, y = oy + r * sc + dy;
+                        if (x >= x1 || y >= y1) continue;
+                        uint8_t *p = px + 4 * ((size_t)y * w + x);
+                        p[0] = col[0]; p[1] = col[1]; p[2] = col[2]; p[3] = 255;
+                    }
+            }
+    }
+    return ox;
 }
 
 /* draw the overlay into an RGBA8 image of w x h (row stride w), glyph scale sc */
 static void overlay_draw(uint8_t *px, uint32_t w, uint32_t h, int sc) {
-    const int cw = 6 * sc, ch = 9 * sc, pad = 2 * sc;
+    const int ch = 9 * sc, pad = 2 * sc;
     int x1, y1; overlay_box(sc, &x1, &y1);
     if (x1 > (int)w) x1 = (int)w;
     if (y1 > (int)h) y1 = (int)h;
@@ -421,20 +442,11 @@ static void overlay_draw(uint8_t *px, uint32_t w, uint32_t h, int sc) {
         uint8_t col[3] = { 255, 255, 255 };
         if (l == 0) { col[0] = 120; col[1] = 255; col[2] = 120; }     /* FPS line in green */
         else if (l == OV_LINES - 1) { col[0] = col[1] = col[2] = 150; }  /* hint in grey */
-        int ox = pad, oy = pad + l * ch;
-        for (const char *s = OV.line[l]; *s; s++, ox += cw) {
-            const uint8_t *g = font5x7[toupper((unsigned char)*s) & 0x7F];
-            for (int r = 0; r < 7; r++)
-                for (int b = 0; b < 5; b++) {
-                    if (!(g[r] & (0x10 >> b))) continue;
-                    for (int dy = 0; dy < sc; dy++)
-                        for (int dx = 0; dx < sc; dx++) {
-                            int x = ox + b * sc + dx, y = oy + r * sc + dy;
-                            if (x >= x1 || y >= y1) continue;
-                            uint8_t *p = px + 4 * ((size_t)y * w + x);
-                            p[0] = col[0]; p[1] = col[1]; p[2] = col[2]; p[3] = 255;
-                        }
-                }
+        int ox = overlay_text(px, w, x1, y1, pad, pad + l * ch, OV.line[l], sc, col);
+        if (l == 0 && OV.on == 1) {             /* the small grey hint, on the line's baseline */
+            const int hs = sc > 1 ? sc / 2 : 1;
+            const uint8_t grey[3] = { 150, 150, 150 };
+            overlay_text(px, w, x1, y1, ox, pad + 7 * (sc - hs), OV_HINT, hs, grey);
         }
     }
 }

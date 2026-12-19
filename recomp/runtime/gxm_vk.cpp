@@ -201,6 +201,7 @@ struct V {
     bool rgb_attr_ok[64]{};             /* indexed by VkFormat < 64 */
     Image dummy_tex, dummy_cube; VkSampler dummy_sampler = 0;
     bool mirror_clamp = false;          /* samplerMirrorClampToEdge enabled */
+    float aniso = 0;                    /* max anisotropy for linear-min samplers (0 = off; NOVA_ANISO) */
     std::map<std::pair<VkFormat, int>, VkRenderPass> rps;
     std::map<std::pair<uint64_t, uint64_t>, Image> colors;   /* (w,h,fmt) -> image */
     std::map<uint64_t, Image> depths;
@@ -438,6 +439,16 @@ void vk_init(SharedReq *sh = nullptr) {
     VkPhysicalDeviceFeatures want{};
     want.fillModeNonSolid = pf.fillModeNonSolid; want.depthBiasClamp = pf.depthBiasClamp;
     want.independentBlend = pf.independentBlend; want.shaderInt16 = pf.shaderInt16;
+    {   /* NOVA_ANISO: anisotropic filtering, 16 by default; 0 or 1 turns it off, 2/4/8 cap it (2026-12-19) */
+        const char *e = getenv("NOVA_ANISO");
+        float a = e && *e ? (float)atoi(e) : 16.0f;
+        if (a > 1 && pf.samplerAnisotropy) {
+            want.samplerAnisotropy = VK_TRUE;
+            VkPhysicalDeviceProperties pp; vkGetPhysicalDeviceProperties(V.pd, &pp);
+            V.aniso = std::min(a, pp.limits.maxSamplerAnisotropy);
+        }
+        LOG("gxm_vk: anisotropic filtering %s (%.0fx)", V.aniso > 1 ? "on" : "off", V.aniso);
+    }
     VkPhysicalDeviceVulkan11Features f11{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES };
     VkPhysicalDeviceVulkan12Features f12{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
     VkPhysicalDeviceFeatures2 pf2{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
@@ -1119,6 +1130,9 @@ VkSampler sampler_for(const uint32_t *t) {
     si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     si.mipLodBias = std::clamp(((float)bias - 31.0f) / 8.0f, -V.props.limits.maxSamplerLodBias, V.props.limits.maxSamplerLodBias);
     si.minLod = 0; si.maxLod = mips_on() ? VK_LOD_CLAMP_NONE : 0;
+    /* anisotropy only where the game asked for linear minification: point-sampled textures (UI, lookup tables) keep
+     * their exact texels. Screen-aligned reads (post-processing, 2D) have an isotropic footprint and are unaffected. */
+    if (V.aniso > 1 && si.minFilter == VK_FILTER_LINEAR) { si.anisotropyEnable = VK_TRUE; si.maxAnisotropy = V.aniso; }
     VkSampler s; VKCHECK(vkCreateSampler(V.dev, &si, 0, &s));
     V.samplers[key] = s;
     return s;
