@@ -25,6 +25,7 @@ build/
 # Third-party sources fetched by third_party/fetch_deps.sh
 third_party/glslang/
 third_party/fmt/
+third_party/imgui/
 third_party/_dl/
 
 # Python

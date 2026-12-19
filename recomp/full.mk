@@ -16,7 +16,7 @@ CXXFLAGS := -std=c++23 -O2 -g -DNDEBUG -Wall -Wno-unused-function -Wno-missing-b
     -iframework $(SDK)/System/Library/Frameworks \
     -Ithird_party/vita3k/shim -Ithird_party/vita3k/shader/include -Ithird_party/vita3k/gxm/include \
     -Ithird_party/vita3k/features/include -Ithird_party/vita3k/util/include -Ithird_party/glslang -Ithird_party/fmt/include \
-    -isystem /opt/homebrew/include
+    -isystem /opt/homebrew/include -Ithird_party/imgui
 CHUNKS  := $(sort $(wildcard $(B)/chunk_*.c))
 OBJS    := $(CHUNKS:.c=.o) $(B)/thunks.o $(B)/boot.o
 RT_SRC  := $(wildcard recomp/runtime/*.c)
@@ -26,15 +26,26 @@ RT_OBJS := $(patsubst recomp/runtime/%.c,$(B)/rt/%.o,$(RT_SRC)) $(patsubst recom
 LA9_SRC := $(wildcard third_party/libatrac9/*.c)
 LA9_OBJS := $(patsubst third_party/libatrac9/%.c,$(B)/la9/%.o,$(LA9_SRC))
 RT_HDRS := $(wildcard recomp/runtime/*.h)
+# Dear ImGui (MIT, fetched into third_party/imgui by third_party/fetch_deps.sh) for the F3 settings menu (menu.cpp)
+IMGUI   := third_party/imgui
+IMGUI_SRC := imgui.cpp imgui_draw.cpp imgui_tables.cpp imgui_widgets.cpp backends/imgui_impl_sdl3.cpp backends/imgui_impl_vulkan.cpp
+IMGUI_OBJS := $(patsubst %.cpp,$(B)/imgui/%.o,$(IMGUI_SRC))
 
-$(B)/nova: $(OBJS) $(RT_OBJS) $(LA9_OBJS) $(V3K)
-	clang++ -o $@ $(OBJS) $(RT_OBJS) $(LA9_OBJS) $(V3K) -pthread $(LIBS)
+$(B)/nova: $(OBJS) $(RT_OBJS) $(LA9_OBJS) $(IMGUI_OBJS) $(V3K)
+	clang++ -o $@ $(OBJS) $(RT_OBJS) $(LA9_OBJS) $(IMGUI_OBJS) $(V3K) -pthread $(LIBS)
+
+$(IMGUI)/imgui.h:
+	sh third_party/fetch_deps.sh
+
+$(B)/imgui/%.o: $(IMGUI)/%.cpp $(IMGUI)/imgui.h
+	@mkdir -p $(dir $@)
+	clang++ -std=c++17 -O2 -g -DNDEBUG -w -I$(IMGUI) -isystem /opt/homebrew/include -c -o $@ $<
 
 $(V3K):
 	$(MAKE) -f third_party/vita3k.mk
 
 # the C++ runtime includes Vita3K headers that use fmt/glslang, which the $(V3K) build fetches first
-$(B)/rt/%.o: recomp/runtime/%.cpp $(RT_HDRS) | $(B)/rt $(V3K)
+$(B)/rt/%.o: recomp/runtime/%.cpp $(RT_HDRS) | $(B)/rt $(V3K) $(IMGUI)/imgui.h
 	clang++ $(CXXFLAGS) -c -o $@ $<
 
 $(B)/%.o: $(B)/%.c recomp/runtime/cpu.h recomp/runtime/neon.h

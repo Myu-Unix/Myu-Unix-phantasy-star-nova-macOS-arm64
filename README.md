@@ -52,7 +52,9 @@ logs in `out/logs/`.
 
 **Controls:** arrows = d-pad, Z cross, X circle, A square, S triangle, Q/W = L/R, Enter start,
 Backspace select, mouse = front touch panel; gamepads work through SDL3.
-F1 toggles the FPS overlay, F2 switches the internal resolution (1x/2x).
+F3 opens the settings menu (FPS overlay, internal resolution, frame rate, filtering, volume, fullscreen and more;
+Save keeps them in `out/settings.env`),
+Cmd+F toggles fullscreen.
 `start.sh` lists the `NOVA_*` environment switches (resolution, frame cap, debugging aids).
 
 ## Better English text (optional)
@@ -104,6 +106,7 @@ Third-party components keep their own licenses:
 | LibAtrac9 (`third_party/libatrac9/`) | MIT (`LICENSE`) |
 | HEVAG table (`recomp/runtime/hevag_coefs.h`, from vgmstream) | ISC (notice in the file) |
 | glslang SPIR-V builder, fmt (fetched at build time) | BSD-3-Clause / Apache-2.0, MIT |
+| Dear ImGui (fetched at build time, F3 settings menu) | MIT |
 | SDL3, MoltenVK, FFmpeg (Homebrew, linked dynamically) | zlib, Apache-2.0, GPL-3.0-or-later |
 
 The game itself is not covered: no game data is distributed, and the recompiled output in `build/`

@@ -6,6 +6,7 @@
 #include <SPIRV/disassemble.h>
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -24,6 +25,7 @@ int main(int argc, char **argv) {
     FeatureState features{};
     features.spirv_shader = true;
     features.support_unknown_format = true;  // Vulkan: storage images of unknown format
+    { const char *e = getenv("NOVA_SHADER_FASTPACK"); features.nova_f16_pack = e && *e ? atoi(e) : 2; }   // as the runtime
 
     int ok = 0, bad = 0;
     for (; i < argc; i++) {

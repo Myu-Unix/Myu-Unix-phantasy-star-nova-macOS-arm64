@@ -10,16 +10,19 @@
  *
  * Keys: arrows = d-pad, Z = cross, X = circle, A = square, S = triangle, Q/W = L/R, Enter = start,
  * Backspace = select; left stick = WASD-free (gamepad only); mouse button = front touch.
- * F1 cycles the overlay: compact (game FPS) -> detailed (GXM scenes/s, presenter FPS, rendering path) -> hidden;
- * NOVA_OVERLAY=0 starts it hidden, NOVA_OVERLAY=2 detailed.
- * F2 switches the internal resolution between 1x and NOVA_SCALE (2x when started at 1x), from the next GXM scene on;
- * the presenter therefore always runs on the backend's device when it can.
+ * The overlay is compact (game FPS) / detailed (GXM scenes/s, presenter FPS, rendering path) / hidden, chosen in the
+ * settings menu; NOVA_OVERLAY=0 starts it hidden, NOVA_OVERLAY=2 detailed. The menu also switches the internal
+ * resolution from the next GXM scene on, so the presenter always runs on the backend's device when it can.
+ * F3 (the only function key) opens the settings menu (menu.cpp, Dear ImGui), drawn over the swapchain image after the blit; while the pointer is
+ * over it, mouse buttons do not touch the game's panel. Cmd+F (or NOVA_FULLSCREEN=1 at start) toggles fullscreen.
  */
 #include "hle.h"
 #include "display.h"
 #include "input.h"
 #include "gxm.h"
 #include "gxm_vk.h"
+#include "menu.h"
+#include "settings.h"
 #include <ctype.h>
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
@@ -91,13 +94,16 @@ static void utf8_push(const char *s) {          /* SDL_EVENT_TEXT_INPUT → code
  *   <from>-<to>/<period>:<button>     press it for 6 frames every <period> vblanks in [from, to)
  *   <vb>:text=<chars>                 type text into an open SceIme; <vb>:enter / <vb>:escape
  *   sticks: lup ldown lleft lright rup rdown rleft rright (pushed fully, like a button: <vb>:lup:120)
- *   <vb>:scale                        switch the internal resolution, as F2 does
+ *   <vb>:scale                        toggle the internal resolution between 1x and the higher scale (as F2 did before 2026-12-19)
+ *   <vb>:menu                         open/close the settings menu, as F3 does (window only)
+ *   <vb>:fullscreen                   toggle fullscreen, as Cmd+F does (window only)
  * Example: NOVA_INPUT=2500:start,2700-4000/60:cross,4100:text=Nova,4160:enter
  * Called with in_m held. */
 #define SCRIPT_MAX 128
 static struct {
     int parsed, n;
-    struct { uint64_t from, to, period, len; uint32_t bits; char text[64]; int fired, scale; } s[SCRIPT_MAX];
+    struct { uint64_t from, to, period, len; uint32_t bits; char text[64]; int fired, scale, menu; } s[SCRIPT_MAX];
+    int menu_req, fs_req;               /* menu / fullscreen steps fired, for the presenter thread */
 } SC;
 static uint32_t script_button(const char *b) {
     static const struct { const char *n; uint32_t bit; } m[] = {
@@ -129,6 +135,8 @@ static void script_parse(void) {
         else if (!strcmp(what, "enter")) st->text[0] = IME_KEY_ENTER;
         else if (!strcmp(what, "escape")) st->text[0] = IME_KEY_ESCAPE;
         else if (!strcmp(what, "scale")) st->scale = 1;
+        else if (!strcmp(what, "menu")) st->menu = 1;
+        else if (!strcmp(what, "fullscreen")) st->menu = 2;
         else {
             char *c2 = strchr(what, ':');
             if (c2) { *c2 = 0; st->len = strtoull(c2 + 1, 0, 10); }
@@ -144,7 +152,10 @@ static void script_apply(InputState *s) {
     uint64_t vb = display_vblank_count();
     for (int i = 0; i < SC.n; i++) {
         __typeof__(SC.s[0]) *st = &SC.s[i];
-        if (st->scale) {
+        if (st->menu) {
+            if (!st->fired && vb >= st->from) { st->fired = 1; if (st->menu == 2) SC.fs_req++; else SC.menu_req++;
+                                              rt_log("NOVA_INPUT @%llu: %s", (unsigned long long)vb, st->menu == 2 ? "fullscreen" : "settings menu"); }
+        } else if (st->scale) {
             if (!st->fired && vb >= st->from) { st->fired = 1; rt_log("NOVA_INPUT @%llu: internal resolution %ux", (unsigned long long)vb, gxm_vk_toggle_scale()); }
         } else if (st->text[0]) {
             if (!st->fired && vb >= st->from) {
@@ -227,6 +238,7 @@ static void create_swapchain(void) {
     uint32_t count = caps.minImageCount + 1;
     if (caps.maxImageCount && count > caps.maxImageCount) count = caps.maxImageCount;
     VkSwapchainKHR old = PV.sc;
+    menu_swapchain_release();                   /* its framebuffers use the old images */
     VkSwapchainCreateInfoKHR ci = {
         .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, .surface = PV.surf, .minImageCount = count,
         .imageFormat = PV.scfmt, .imageColorSpace = cs, .imageExtent = PV.ext, .imageArrayLayers = 1,
@@ -237,6 +249,7 @@ static void create_swapchain(void) {
     VKCHECK(vkCreateSwapchainKHR(PV.dev, &ci, 0, &PV.sc));
     if (old) vkDestroySwapchainKHR(PV.dev, old, 0);
     PV.nimg = 8; VKCHECK(vkGetSwapchainImagesKHR(PV.dev, PV.sc, &PV.nimg, PV.img));
+    menu_swapchain(PV.img, PV.nimg, PV.ext, PV.scfmt);
 }
 
 static void create_fb_image(uint32_t w, uint32_t h) {
@@ -327,6 +340,8 @@ device_done:;
     VKCHECK(vkAllocateMemory(PV.dev, &ai, 0, &PV.stage_mem));
     VKCHECK(vkBindBufferMemory(PV.dev, PV.stage, PV.stage_mem, 0));
     VKCHECK(vkMapMemory(PV.dev, PV.stage_mem, 0, PV.stage_size, 0, &PV.stage_ptr));
+    MenuVk mv = { .win = PV.win, .inst = PV.inst, .pd = PV.pd, .dev = PV.dev, .q = PV.q, .qf = PV.qf };
+    menu_attach(&mv);                           /* the swapchain part comes from create_swapchain */
     create_swapchain();
     create_fb_image(960, 544);
 }
@@ -338,9 +353,9 @@ static void barrier(VkImage img, VkImageLayout from, VkImageLayout to, VkAccessF
     vkCmdPipelineBarrier(PV.cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, 0, 0, 0, 1, &b);
 }
 
-/* ------------------------------------------------------------------ overlay (F1)
+/* ------------------------------------------------------------------ overlay (settings menu: Overlay)
  * Drawn on the CPU into the staging copy of the frame (not guest memory), so it scales with the picture and
- * needs no pipeline. The compact line ends in a small "Press F1" hint. 5x7 glyphs, upper case only (lower case is drawn as upper case); bit 4 = left column. */
+ * needs no pipeline. The compact line ends in a small "F3: settings" hint. 5x7 glyphs, upper case only (lower case is drawn as upper case); bit 4 = left column. */
 static const uint8_t font5x7[128][7] = {
     ['0'] = { 0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E }, ['1'] = { 0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E },
     ['2'] = { 0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F }, ['3'] = { 0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E },
@@ -366,8 +381,9 @@ static const uint8_t font5x7[128][7] = {
     ['%'] = { 0x18, 0x19, 0x02, 0x04, 0x08, 0x13, 0x03 }, ['='] = { 0, 0, 0x1F, 0, 0x1F, 0, 0 }, ['_'] = { 0, 0, 0, 0, 0, 0, 0x1F },
     ['<'] = { 0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02 }, ['>'] = { 0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08 },
 };
-#define OV_SCALE 2                              /* in guest pixels: 960x544 → 12x18 cells (times the internal resolution) */
-#define OV_HINT "Press F1"                     /* after the compact line, at half scale, so the menu can be found */
+#define OV_SIZE 0.75f                           /* overlay text size, relative to the original 2 guest pixels per font pixel */
+#define OV_SCALE (2.0f * OV_SIZE)               /* image pixels per font pixel at 1x (times the internal resolution); may be fractional */
+#define OV_HINT "F3: settings"                 /* after the compact line, at half scale, so the menu can be found */
 #define OV_LINES 4
 static struct {
     int on;                                     /* 0 hidden, 1 compact (FPS line only), 2 detailed */
@@ -399,40 +415,44 @@ static void overlay_update(uint64_t presented, uint32_t fbw, uint32_t fbh) {
              PV.gpu_w, PV.gpu_h, fbw ? PV.gpu_w / fbw : 1, PV.ext.width, PV.ext.height, OV.present_fps);
     else snprintf(OV.line[2], sizeof OV.line[2], "Present: fb copy + Vulkan blit, %ux%u -> %ux%u, %.1f Hz",
              fbw, fbh, PV.ext.width, PV.ext.height, OV.present_fps);
-    snprintf(OV.line[3], sizeof OV.line[3], PV.shared ? "F1: hide  F2: internal resolution %ux" : "F1: hide", gxm_vk_scale());
+    snprintf(OV.line[3], sizeof OV.line[3], "F3: settings (overlay, internal resolution %ux)", gxm_vk_scale());
 }
 
-/* the overlay's box at glyph scale sc (pixels per font pixel) */
-static void overlay_box(int sc, int *bw_out, int *bh_out) {
-    const int cw = 6 * sc, ch = 9 * sc, pad = 2 * sc;
+/* glyph scale sc = image pixels per font pixel, possibly fractional: font pixel k covers [k*sc, (k+1)*sc) rounded */
+static inline int ov_px(float v) { return (int)(v + 0.5f); }
+static inline float ov_hint_scale(float sc) { return sc >= 2 ? sc / 2 : 1; }   /* the hint: half size, at least 1 pixel */
+
+/* the overlay's box at glyph scale sc */
+static void overlay_box(float sc, int *bw_out, int *bh_out) {
     int bw = 0;
-    for (int l = 0; l < OV.n; l++) { int n = (int)strlen(OV.line[l]) * cw; if (n > bw) bw = n; }
-    if (OV.on == 1) bw += (int)strlen(OV_HINT) * 6 * (sc > 1 ? sc / 2 : 1);
-    *bw_out = bw + 2 * pad; *bh_out = OV.n * ch + 2 * pad;
+    for (int l = 0; l < OV.n; l++) { int n = ov_px(strlen(OV.line[l]) * 6 * sc); if (n > bw) bw = n; }
+    if (OV.on == 1) bw += ov_px(strlen(OV_HINT) * 6 * ov_hint_scale(sc));
+    *bw_out = bw + 2 * ov_px(2 * sc); *bh_out = ov_px(OV.n * 9 * sc) + 2 * ov_px(2 * sc);
 }
 
 /* draw text at (ox, oy), glyph scale sc, clipped to x1 x y1; returns the x after it */
-static int overlay_text(uint8_t *px, uint32_t w, int x1, int y1, int ox, int oy, const char *s, int sc, const uint8_t col[3]) {
-    for (; *s; s++, ox += 6 * sc) {
+static int overlay_text(uint8_t *px, uint32_t w, int x1, int y1, int ox, int oy, const char *s, float sc, const uint8_t col[3]) {
+    int n = 0;
+    for (; *s; s++, n++) {
         const uint8_t *g = font5x7[toupper((unsigned char)*s) & 0x7F];
+        const float cx = ox + n * 6 * sc;
         for (int r = 0; r < 7; r++)
             for (int b = 0; b < 5; b++) {
                 if (!(g[r] & (0x10 >> b))) continue;
-                for (int dy = 0; dy < sc; dy++)
-                    for (int dx = 0; dx < sc; dx++) {
-                        int x = ox + b * sc + dx, y = oy + r * sc + dy;
-                        if (x >= x1 || y >= y1) continue;
+                int xa = ov_px(cx + b * sc), xb = ov_px(cx + (b + 1) * sc), ya = oy + ov_px(r * sc), yb = oy + ov_px((r + 1) * sc);
+                for (int y = ya; y < yb && y < y1; y++)
+                    for (int x = xa; x < xb && x < x1; x++) {
                         uint8_t *p = px + 4 * ((size_t)y * w + x);
                         p[0] = col[0]; p[1] = col[1]; p[2] = col[2]; p[3] = 255;
                     }
             }
     }
-    return ox;
+    return ov_px(ox + n * 6 * sc);
 }
 
 /* draw the overlay into an RGBA8 image of w x h (row stride w), glyph scale sc */
-static void overlay_draw(uint8_t *px, uint32_t w, uint32_t h, int sc) {
-    const int ch = 9 * sc, pad = 2 * sc;
+static void overlay_draw(uint8_t *px, uint32_t w, uint32_t h, float sc) {
+    const int pad = ov_px(2 * sc);
     int x1, y1; overlay_box(sc, &x1, &y1);
     if (x1 > (int)w) x1 = (int)w;
     if (y1 > (int)h) y1 = (int)h;
@@ -442,11 +462,11 @@ static void overlay_draw(uint8_t *px, uint32_t w, uint32_t h, int sc) {
         uint8_t col[3] = { 255, 255, 255 };
         if (l == 0) { col[0] = 120; col[1] = 255; col[2] = 120; }     /* FPS line in green */
         else if (l == OV_LINES - 1) { col[0] = col[1] = col[2] = 150; }  /* hint in grey */
-        int ox = overlay_text(px, w, x1, y1, pad, pad + l * ch, OV.line[l], sc, col);
+        int ox = overlay_text(px, w, x1, y1, pad, pad + ov_px(l * 9 * sc), OV.line[l], sc, col);
         if (l == 0 && OV.on == 1) {             /* the small grey hint, on the line's baseline */
-            const int hs = sc > 1 ? sc / 2 : 1;
+            const float hs = ov_hint_scale(sc);
             const uint8_t grey[3] = { 150, 150, 150 };
-            overlay_text(px, w, x1, y1, ox, pad + 7 * (sc - hs), OV_HINT, hs, grey);
+            overlay_text(px, w, x1, y1, ox, pad + ov_px(7 * (sc - hs)), OV_HINT, hs, grey);
         }
     }
 }
@@ -520,7 +540,8 @@ static int present_frame(void) {
             .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .dstOffsets = { { ox, oy, 0 }, { ox + dw, oy + dh, 1 } } };
         vkCmdBlitImage(PV.cb, PV.fbimg, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, sw, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, VK_FILTER_LINEAR);
     }
-    barrier(sw, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_ACCESS_TRANSFER_WRITE_BIT, 0);
+    if (!menu_record(PV.cb, idx))               /* the menu's render pass ends in PRESENT_SRC itself */
+        barrier(sw, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_ACCESS_TRANSFER_WRITE_BIT, 0);
     VKCHECK(vkEndCommandBuffer(PV.cb));
     VkPipelineStageFlags ws = VK_PIPELINE_STAGE_TRANSFER_BIT;
     VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = 1, .pWaitSemaphores = &PV.acq, .pWaitDstStageMask = &ws,
@@ -548,7 +569,7 @@ static uint32_t key_buttons(void) {
 static uint8_t axis(Sint16 v) { return (uint8_t)((v + 32768) >> 8); }
 static void update_input(void) {
     InputState s = { .lx = 128, .ly = 128, .rx = 128, .ry = 128 };
-    s.buttons = key_buttons();
+    s.buttons = menu_wants_keyboard() ? 0 : key_buttons();
     pthread_mutex_lock(&in_m);                   /* typing a name must not press Z/X/A/S/Enter... */
     if (TX.kb_mute) { if (!TX.want && !s.buttons) TX.kb_mute = 0; s.buttons = 0; }
     pthread_mutex_unlock(&in_m);
@@ -563,7 +584,7 @@ static void update_input(void) {
         s.rx = axis(SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHTX)); s.ry = axis(SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHTY));
     }
     float mx, my;
-    if (SDL_GetMouseState(&mx, &my) & SDL_BUTTON_LMASK) {          /* window → 960×544 picture → panel units */
+    if ((SDL_GetMouseState(&mx, &my) & SDL_BUTTON_LMASK) && !menu_wants_mouse()) {          /* window → 960×544 picture → panel units */
         int ww, wh; SDL_GetWindowSize(PV.win, &ww, &wh);
         float k = (float)ww / 960 < (float)wh / 544 ? (float)ww / 960 : (float)wh / 544;
         float px = (mx - (ww - 960 * k) / 2) / k, py = (my - (wh - 544 * k) / 2) / k;
@@ -574,6 +595,17 @@ static void update_input(void) {
     }
     pthread_mutex_lock(&in_m); in_state = s; pthread_mutex_unlock(&in_m);
 }
+
+/* ------------------------------------------------------------------ settings (settings.h, for the F3 menu) */
+int present_overlay_mode(void) { return OV.on < 0 ? 1 : OV.on; }
+void present_set_overlay(int mode) { OV.on = mode < 0 ? 0 : mode > 2 ? 2 : mode; OV.t_us = 0; }
+int present_fullscreen(void) { return PV.win && (SDL_GetWindowFlags(PV.win) & SDL_WINDOW_FULLSCREEN) != 0; }
+void present_set_fullscreen(int on) {
+    if (!PV.win) return;
+    if (!SDL_SetWindowFullscreen(PV.win, on != 0)) rt_log("fullscreen: %s", SDL_GetError());
+    else rt_log("fullscreen %s", on ? "on" : "off");
+}
+int present_shares_device(void) { return PV.shared; }
 
 /* ------------------------------------------------------------------ main loop (process main thread) */
 static void *join_main(void *arg) { pthread_join(((GThread *)arg)->host, 0); exit(0); }
@@ -590,29 +622,35 @@ void present_main(GThread *guest_main) {
     display_init();
     uint64_t last = 0, frames = 0, t0 = rt_time_us();
     { const char *e = getenv("NOVA_OVERLAY"); OV.on = e && *e == '0' ? 0 : e && *e == '2' ? 2 : 1; }
+    { const char *e = getenv("NOVA_FULLSCREEN"); if (e && *e && *e != '0') present_set_fullscreen(1); }
     for (;;) {
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
             if (e.type == SDL_EVENT_QUIT) { rt_log("window closed"); QLOCK(); vkDeviceWaitIdle(PV.dev); _exit(0); }
+            menu_event(&e);
             if (e.type == SDL_EVENT_GAMEPAD_ADDED && !pad) pad = SDL_OpenGamepad(e.gdevice.which);
+            if (e.type == SDL_EVENT_KEY_DOWN && e.key.scancode == SDL_SCANCODE_F3 && !e.key.repeat) {
+                menu_toggle();
+                rt_log("settings menu %s (F3)", menu_visible() ? "open" : "closed");
+            }
+            if (e.type == SDL_EVENT_KEY_DOWN && e.key.scancode == SDL_SCANCODE_F && (e.key.mod & SDL_KMOD_GUI) && !e.key.repeat)
+                present_set_fullscreen(!present_fullscreen());
             if (e.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) { QLOCK(); vkDeviceWaitIdle(PV.dev); QUNLOCK(); create_swapchain(); }
-            if (e.type == SDL_EVENT_KEY_DOWN && e.key.scancode == SDL_SCANCODE_F1 && !e.key.repeat) {
-                OV.on = (OV.on + 1) % 3;            /* compact -> detailed -> hidden */
-                OV.t_us = 0;                       /* restart the rate sample */
-                rt_log("overlay %s (F1)", OV.on == 2 ? "detailed" : OV.on ? "compact" : "off");
-            }
-            if (e.type == SDL_EVENT_KEY_DOWN && e.key.scancode == SDL_SCANCODE_F2 && !e.key.repeat) {
-                if (PV.shared) rt_log("internal resolution %ux (F2)", gxm_vk_toggle_scale());
-                else rt_log("F2: the presenter does not share the GXM device: internal resolution stays %ux", gxm_vk_scale());
-            }
             text_event(&e);
         }
         text_sync();
         update_input();
+        {   /* NOVA_INPUT menu steps (fired on the guest thread, applied here) */
+            static int menu_done, fs_done;
+            pthread_mutex_lock(&in_m); int req = SC.menu_req, fs = SC.fs_req; pthread_mutex_unlock(&in_m);
+            for (; menu_done < req; menu_done++) { menu_toggle(); rt_log("settings menu %s (NOVA_INPUT)", menu_visible() ? "open" : "closed"); }
+            for (; fs_done < fs; fs_done++) present_set_fullscreen(!present_fullscreen());
+        }
         uint64_t vb = display_vblank_count();
         if (vb == last) { SDL_Delay(1); continue; }
         last = vb;
         if (OV.on) { DisplayFb f; display_get_fb(&f); overlay_update(frames, f.width, f.height); }
+        menu_frame();
         if (!present_frame()) { QLOCK(); vkDeviceWaitIdle(PV.dev); QUNLOCK(); create_swapchain(); }
         if (++frames % 600 == 0) TRACE("presenter: %llu frames, %.1f fps", (unsigned long long)frames, frames / ((rt_time_us() - t0) / 1e6));
     }

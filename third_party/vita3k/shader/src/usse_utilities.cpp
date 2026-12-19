@@ -507,6 +507,25 @@ static spv::Function *make_f16_pack_func(spv::Builder &b, const SpirvUtilFunctio
         const spv::Id scalar = b.makeUintConstant(value);
         return b.makeCompositeConstant(type_ui32_v2, { scalar, scalar });
     };
+    // [nova] features.nova_f16_pack: 1 packs with a plain conversion (no saturation / NaN fix-ups); 2 clamps to the
+    // largest half first (a finite overflow gives 65504, as on a Vita; a NaN is not preserved). The exact emulation
+    // below costs about half the GPU time of a 4x frame on the M1 (RESEARCH.md §42).
+    if (features.nova_f16_pack) {
+        if (features.nova_f16_pack == 2) {
+            const spv::Id lim = b.makeFloatConstant(65504.0f), nlim = b.makeFloatConstant(-65504.0f);
+            extracted = b.createBuiltinCall(type_f32_v2, utils.std_builtins, GLSLstd450FClamp,
+                { extracted, b.makeCompositeConstant(type_f32_v2, { nlim, nlim }), b.makeCompositeConstant(type_f32_v2, { lim, lim }) });
+        }
+        if (features.use_f16_conversion) {
+            b.addCapability(spv::CapabilityFloat16);
+            extracted = b.createUnaryOp(spv::OpFConvert, b.makeVectorType(b.makeFloatType(16), 2), extracted);
+            extracted = b.createUnaryOp(spv::OpBitcast, type_ui32, extracted);
+        } else
+            extracted = b.createBuiltinCall(type_ui32, utils.std_builtins, GLSLstd450PackHalf2x16, { extracted });
+        b.makeReturn(false, b.createUnaryOp(spv::OpBitcast, type_f32, extracted));
+        b.setBuildPoint(last_build_point);
+        return f16_pack_func;
+    }
     const spv::Id bits = b.createUnaryOp(spv::OpBitcast, type_ui32_v2, extracted);
     const spv::Id magnitude = b.createBinOp(spv::OpBitwiseAnd, type_ui32_v2, bits, uvec2_constant(0x7FFFFFFF));
     const spv::Id infinity = uvec2_constant(0x7F800000);

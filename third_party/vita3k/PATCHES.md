@@ -31,6 +31,10 @@ Patches to Vita3K files (each marked `[nova]` in the source):
    LOD), and pass the ddy operand for mode 3. The game's gameplay shaders sample through the texture buffer with implicit
    LOD (mode 0); Vita3K logged "Unhandled load using texture buffer with sb mode 0 and lod mode 0" and skipped the sample,
    leaving the destination at 0 (black surfaces with stray lit pixels). (2026-12-16, confirmed in game.)
+5. `shader/src/usse_utilities.cpp` (`make_f16_pack_func`) and `features/include/features/state.h` (new field
+   `nova_f16_pack`): 0 is Vita3K's exact bit-level emulation; 1 packs with a plain `packHalf2x16`; 2 clamps to ±65504
+   first (keeps the Vita's finite-overflow rule, not its NaN pattern). The runtime and `gxp2spv` set it from
+   `NOVA_SHADER_FASTPACK`, default 2: it halves the GPU time at 4x (RESEARCH.md §42). (2026-12-19.)
 
 Dependencies, fetched by `third_party/fetch_deps.sh` at Vita3K's submodule pins:
 glslang `fc9889c8` (SPIRV builder + disassembler only) and fmt `1be298e1`.

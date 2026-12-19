@@ -33,6 +33,18 @@ static Port ports[NPORTS];
 static pthread_mutex_t au_m = PTHREAD_MUTEX_INITIALIZER;
 static SDL_AudioDeviceID dev;
 static int dev_tried, dev_freq, dev_frames;
+/* master volume, 0..1 (NOVA_VOLUME=0..100 at start, settings menu at run time): the SDL device's gain */
+static float master = -1;
+float audio_volume(void) {
+    if (master < 0) { const char *e = getenv("NOVA_VOLUME"); int v = e && *e ? atoi(e) : 100; master = (v < 0 ? 0 : v > 100 ? 100 : v) / 100.f; }
+    return master;
+}
+void audio_set_volume(float v) {
+    pthread_mutex_lock(&au_m);
+    master = v < 0 ? 0 : v > 1 ? 1 : v;
+    if (dev) SDL_SetAudioDeviceGain(dev, master);
+    pthread_mutex_unlock(&au_m);
+}
 
 static FILE *wav; static uint32_t wav_bytes;
 static void wav_open(void) {
@@ -67,6 +79,7 @@ static void device_open(void) {
     SDL_AudioSpec ds;
     if (!SDL_GetAudioDeviceFormat(dev, &ds, &dev_frames)) { ds.freq = 48000; dev_frames = 0; }
     dev_freq = ds.freq;
+    SDL_SetAudioDeviceGain(dev, audio_volume());
     rt_log("audio: SDL device '%s' (%d Hz, %d-frame period)", SDL_GetAudioDeviceName(dev), dev_freq, dev_frames);
 }
 

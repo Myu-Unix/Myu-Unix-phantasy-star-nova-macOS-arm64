@@ -37,12 +37,14 @@
 #include <vulkan/vulkan.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstdarg>
 #include <cstring>
 #include <map>
+#include <string>
 #include <memory>
 #include <mutex>
 #include <pthread.h>
@@ -72,6 +74,9 @@ struct Perf {
     uint64_t t0 = 0, flips0 = 0, scenes = 0, draws = 0, last_end = 0;
     uint64_t why[4] = {}, why_bytes[4] = {}, changed = 0, decode_ns = 0, hash_ns = 0;
     uint64_t begin = 0, upload = 0, held = 0, tex = 0, submit = 0, wait = 0, wb = 0, outside = 0, uploads_skipped = 0, rtt = 0;
+    uint64_t gpu_busy = 0, gpu_sum = 0, gpu_n = 0;     /* GPU timestamps per scene: busy = union of the scenes' spans */
+    std::map<uint64_t, std::array<uint64_t, 4>> gpu_by;   /* (addr,w,h) -> (ns, end-of-scene ns, scenes, draws) */
+    std::map<uint64_t, uint64_t> draws_by;
 } P;
 static bool perf() {
     if (P.on < 0) { const char *e = getenv("NOVA_PERF"); P.on = e && *e && *e != '0'; }
@@ -140,6 +145,7 @@ struct Surf {
     VkImageView att = 0;                /* level 0 only: the colour attachment */
     uint32_t addr = 0, size = 0, w = 0, h = 0, stride = 0, type = 0, bpp = 4;
     uint32_t scale = 1, levels = 1;
+    bool mutable_ = false;              /* created mutable with its sRGB twin (surface_view may make gamma views) */
     bool valid = false;
     bool ready = false;                 /* valid and its latest scene submitted: the presenter may copy it (under qm) */
     uint64_t xfer_seen = 0, scene = 0;
@@ -160,6 +166,8 @@ struct WriteBack {                      /* what the retirement of a scene writes
 };
 struct Slot {
     VkCommandBuffer up_cb = 0, cb = 0; VkFence fence = 0;
+    bool ts = false;                    /* NOVA_PERF: timestamps 2*i, 2*i+1 of V.tsq were written for this scene */
+    uint32_t ts_w = 0, ts_h = 0, ts_S = 0, ts_draws = 0, ts_addr = 0;   /* its guest size, scale and draws (GPU time by target) */
     VkDescriptorPool dpool = 0;
     Buffer stream, readback;
     std::vector<Image> trash;           /* destroyed when this slot's scene completes */
@@ -201,7 +209,8 @@ struct V {
     bool rgb_attr_ok[64]{};             /* indexed by VkFormat < 64 */
     Image dummy_tex, dummy_cube; VkSampler dummy_sampler = 0;
     bool mirror_clamp = false;          /* samplerMirrorClampToEdge enabled */
-    float aniso = 0;                    /* max anisotropy for linear-min samplers (0 = off; NOVA_ANISO) */
+    VkQueryPool tsq = 0; double ts_ns = 0;  /* NOVA_PERF: GPU timestamps, 2 per slot; ns per tick */
+    float aniso_max = 0;                /* the device's limit, when samplerAnisotropy is enabled (0: unsupported) */
     std::map<std::pair<VkFormat, int>, VkRenderPass> rps;
     std::map<std::pair<uint64_t, uint64_t>, Image> colors;   /* (w,h,fmt) -> image */
     std::map<uint64_t, Image> depths;
@@ -223,6 +232,7 @@ struct V {
     GxmScene sc{};
     VkRenderPass rp = 0, rp_compat = 0; Image *color = 0; Image *depth = 0; uint32_t w = 0, h = 0;
     std::unordered_map<uint64_t, uint64_t> depth_stored;   /* depth image key -> scene that last stored it */
+    std::unordered_map<uint64_t, bool> depth_wanted;      /* depth image keys some scene has force-loaded: stored from then on */
     uint32_t color_bpp = 4;
     uint32_t S = 1;                     /* this scene's scale: V.w/V.h are guest pixels, the images are S times that */
     /* samples per render-target pixel, per axis: a multisampled render target whose colour surface is not downscaled
@@ -259,8 +269,24 @@ static uint32_t async_slots() {         /* NOVA_GXM_ASYNC=0: one slot, waited at
     return n;
 }
 
-/* NOVA_SCALE: internal resolution, 1 (native), 2 (default) or 4, at start; F2 (gxm_vk_toggle_scale) switches between 1x and that
- * scale (2x when started at 1x) at run time, from the next scene on. NOVA_SCALE_NATIVE: colour surface sizes kept at
+/* Options the settings menu (menu.cpp) can change at run time, through gxm_vk_get_option/gxm_vk_set_option (gxm_vk.h).
+ * Each starts from its NOVA_* variable, read on first use; -1 = not read yet. Readers take them at scene or draw time. */
+static std::atomic<int> opts[GXM_OPT_COUNT] = { -1, -1, -1, -1 };
+extern "C" int gxm_vk_get_option(int o) {
+    if (o < 0 || o >= GXM_OPT_COUNT) return 0;
+    int v = opts[o].load(std::memory_order_relaxed);
+    if (v >= 0) return v;
+    static const char *const names[GXM_OPT_COUNT] = { "NOVA_GXM_DEFER", "NOVA_GXM_WIDE_LINES", "NOVA_GXM_DEPTH_LOAD", "NOVA_ANISO" };
+    const char *e = getenv(names[o]);
+    if (o == GXM_OPT_ANISO) { v = e && *e ? atoi(e) : 16; v = v <= 1 ? 1 : v >= 16 ? 16 : v >= 8 ? 8 : v >= 4 ? 4 : 2; }
+    else v = !(e && *e == '0');
+    int z = -1;
+    return opts[o].compare_exchange_strong(z, v) ? v : z;
+}
+extern "C" void gxm_vk_set_option(int o, int v) { if (o >= 0 && o < GXM_OPT_COUNT) opts[o].store(v < 0 ? 0 : v); }
+
+/* NOVA_SCALE: internal resolution, 1 (native), 2 (default) or 4, at start; the settings menu changes it at run time, and the NOVA_INPUT
+ * "scale" step (gxm_vk_toggle_scale) switches between 1x and that scale (2x when started at 1x) at run time, from the next scene on. NOVA_SCALE_NATIVE: colour surface sizes kept at
  * 1x, as WxH separated by commas, or "none" (default: none). */
 static std::atomic<uint32_t> scale_now{0}, scale_hi{0};
 static uint32_t scale_cfg() {
@@ -331,9 +357,10 @@ Buffer make_buffer(VkDeviceSize size, VkBufferUsageFlags usage) {
 }
 
 Image make_image(uint32_t w, uint32_t h, VkFormat fmt, VkImageUsageFlags usage, VkImageAspectFlags aspect, uint32_t levels = 1, uint32_t layers = 1,
-                 VkImageCreateFlags flags = 0) {
+                 VkImageCreateFlags flags = 0, const void *pnext = nullptr) {
     Image im; im.w = w; im.h = h; im.fmt = fmt;
     VkImageCreateInfo ii{ VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+    ii.pNext = pnext;
     ii.imageType = VK_IMAGE_TYPE_2D; ii.format = fmt; ii.extent = { w, h, 1 }; ii.mipLevels = levels; ii.arrayLayers = layers;
     ii.flags = flags;
     if (layers == 6) ii.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
@@ -439,15 +466,15 @@ void vk_init(SharedReq *sh = nullptr) {
     VkPhysicalDeviceFeatures want{};
     want.fillModeNonSolid = pf.fillModeNonSolid; want.depthBiasClamp = pf.depthBiasClamp;
     want.independentBlend = pf.independentBlend; want.shaderInt16 = pf.shaderInt16;
-    {   /* NOVA_ANISO: anisotropic filtering, 16 by default; 0 or 1 turns it off, 2/4/8 cap it (2026-12-19) */
-        const char *e = getenv("NOVA_ANISO");
-        float a = e && *e ? (float)atoi(e) : 16.0f;
-        if (a > 1 && pf.samplerAnisotropy) {
+    {   /* Anisotropic filtering (2026-12-19): the feature is enabled whenever the GPU has it, so the settings menu can change
+         * the level at run time (gxm_opt, GXM_OPT_ANISO); NOVA_ANISO sets the starting level (16 by default, 0/1 off). */
+        if (pf.samplerAnisotropy) {
             want.samplerAnisotropy = VK_TRUE;
             VkPhysicalDeviceProperties pp; vkGetPhysicalDeviceProperties(V.pd, &pp);
-            V.aniso = std::min(a, pp.limits.maxSamplerAnisotropy);
+            V.aniso_max = pp.limits.maxSamplerAnisotropy;
         }
-        LOG("gxm_vk: anisotropic filtering %s (%.0fx)", V.aniso > 1 ? "on" : "off", V.aniso);
+        int a = gxm_vk_get_option(GXM_OPT_ANISO);
+        LOG("gxm_vk: anisotropic filtering %s (%dx, device max %.0f)", a > 1 ? "on" : "off", a, V.aniso_max);
     }
     VkPhysicalDeviceVulkan11Features f11{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES };
     VkPhysicalDeviceVulkan12Features f12{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
@@ -482,6 +509,17 @@ void vk_init(SharedReq *sh = nullptr) {
         sl.up_cb = cbs[0]; sl.cb = cbs[1];
         VkFenceCreateInfo fi{ VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
         VKCHECK(vkCreateFence(V.dev, &fi, 0, &sl.fence));
+    }
+    if (perf()) {                       /* GPU time per scene in the perf report */
+        uint32_t nqf = 0; vkGetPhysicalDeviceQueueFamilyProperties(V.pd, &nqf, 0);
+        std::vector<VkQueueFamilyProperties> qfp(nqf); vkGetPhysicalDeviceQueueFamilyProperties(V.pd, &nqf, qfp.data());
+        VkPhysicalDeviceProperties pp; vkGetPhysicalDeviceProperties(V.pd, &pp);
+        if (V.qf < nqf && qfp[V.qf].timestampValidBits && pp.limits.timestampPeriod > 0) {
+            VkQueryPoolCreateInfo qi{ VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
+            qi.queryType = VK_QUERY_TYPE_TIMESTAMP; qi.queryCount = 3 * V.nslots;
+            VKCHECK(vkCreateQueryPool(V.dev, &qi, 0, &V.tsq));
+            V.ts_ns = pp.limits.timestampPeriod;
+        }
     }
     VkPipelineCacheCreateInfo pci{ VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO };
     VKCHECK(vkCreatePipelineCache(V.dev, &pci, 0, &V.pcache));
@@ -538,6 +576,8 @@ void vk_init(SharedReq *sh = nullptr) {
     for (VkFormat f : { VK_FORMAT_R8G8B8_UNORM, VK_FORMAT_R8G8B8_UINT, VK_FORMAT_R16G16B16_SFLOAT, VK_FORMAT_R16G16B16_UNORM })
         rgb_all &= V.rgb_attr_ok[f];
     V.features.support_rgb_attributes = rgb_all;
+    /* f16 packing in translated shaders: NOVA_SHADER_FASTPACK=0 exact Vita emulation, 1 plain, 2 (default) clamp (RESEARCH.md §42) */
+    { const char *e = getenv("NOVA_SHADER_FASTPACK"); int m = e && *e ? atoi(e) : 2; V.features.nova_f16_pack = m < 0 || m > 2 ? 2 : m; }
 
     /* dummy texture (opaque magenta marks an unsupported texture) and sampler */
     V.dummy_tex = make_image(1, 1, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
@@ -568,17 +608,20 @@ void vk_init(SharedReq *sh = nullptr) {
         VKCHECK(vkResetFences(V.dev, 1, &V.fence));
     }
     if (sh) { sh->ok = true; V.shared = true; }
-    LOG("gxm_vk: %s, depth %s, scaled attributes %s, RGB attributes %s, internal resolution %ux%s, %u scene slots%s", V.props.deviceName,
+    LOG("gxm_vk: %s, depth %s, scaled attributes %s, RGB attributes %s, f16 packing %s, internal resolution %ux%s, %u scene slots%s", V.props.deviceName,
         V.depth_fmt == VK_FORMAT_D32_SFLOAT_S8_UINT ? "D32S8" : "D24S8",
-        V.features.support_scaled_attribute_formats ? "yes" : "no", V.features.support_rgb_attributes ? "yes" : "no", scale_cfg(),
+        V.features.support_scaled_attribute_formats ? "yes" : "no", V.features.support_rgb_attributes ? "yes" : "no",
+        V.features.nova_f16_pack == 2 ? "fast (clamp)" : V.features.nova_f16_pack == 1 ? "plain" : "exact", scale_cfg(),
         V.shared ? ", device shared with the presenter" : "", V.nslots, V.nslots > 1 ? " (async)" : " (synchronous)");
 }
 
 /* ------------------------------------------------------------------ render passes and targets */
 /* depth_load: the depth/stencil attachment keeps its contents (a force-loaded depth surface); otherwise it is cleared.
- * Both variants are compatible render passes, so pipelines and framebuffers are made with the clear one. */
-VkRenderPass render_pass(VkFormat cf, bool depth_load = false) {
-    auto key = std::make_pair(cf, depth_load ? 1 : 0);
+ * depth_store: its contents are stored for a later scene that force-loads them; otherwise they are dropped (DONT_CARE),
+ * which on a tile-based GPU saves writing the whole depth image (~42 MB per scene at 4x, RESEARCH.md §41).
+ * All variants are compatible render passes, so pipelines and framebuffers are made with the clear+store one. */
+VkRenderPass render_pass(VkFormat cf, bool depth_load = false, bool depth_store = true) {
+    auto key = std::make_pair(cf, (depth_load ? 1 : 0) | (depth_store ? 2 : 0));
     auto it = V.rps.find(key);
     if (it != V.rps.end()) return it->second;
     VkAttachmentDescription at[2] = {};
@@ -587,8 +630,9 @@ VkRenderPass render_pass(VkFormat cf, bool depth_load = false) {
     at[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; at[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
     at[0].initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL; at[0].finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     at[1].format = V.depth_fmt; at[1].samples = VK_SAMPLE_COUNT_1_BIT;
-    at[1].loadOp = depth_load ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR; at[1].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-    at[1].stencilLoadOp = at[1].loadOp; at[1].stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE;
+    at[1].loadOp = depth_load ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
+    at[1].storeOp = depth_store ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    at[1].stencilLoadOp = at[1].loadOp; at[1].stencilStoreOp = at[1].storeOp;
     at[1].initialLayout = depth_load ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
     at[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
     VkAttachmentReference cr = { 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL }, dr = { 1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL };
@@ -1110,7 +1154,10 @@ VkSampler sampler_for(const uint32_t *t) {
     uint32_t bias = mips_on() ? (t[0] >> 19) & 63 : 31;
     uint32_t cube = tex_is_cube(t);
     if ((t[1] >> 29 << 29) == SCE_GXM_TEXTURE_LINEAR_STRIDED) minf = magf;     /* linear strided: min filter = mag filter */
-    uint64_t key = vaddr | uaddr << 3 | minf << 6 | magf << 8 | mipf << 10 | bias << 11 | cube << 17;
+    /* the anisotropy level is part of the key: a change in the menu makes new samplers, and the old ones (perhaps still in
+     * use by scenes in flight) stay cached */
+    const uint32_t aniso = (minf == SCE_GXM_TEXTURE_FILTER_LINEAR || minf == SCE_GXM_TEXTURE_FILTER_MIPMAP_LINEAR) && V.aniso_max > 1 ? (uint32_t)std::min<float>((float)gxm_vk_get_option(GXM_OPT_ANISO), V.aniso_max) : 0;
+    uint64_t key = vaddr | uaddr << 3 | minf << 6 | magf << 8 | mipf << 10 | bias << 11 | cube << 17 | (uint64_t)aniso << 18;
     auto it = V.samplers.find(key);
     if (it != V.samplers.end()) return it->second;
     auto addr = [](uint32_t m) {
@@ -1132,7 +1179,7 @@ VkSampler sampler_for(const uint32_t *t) {
     si.minLod = 0; si.maxLod = mips_on() ? VK_LOD_CLAMP_NONE : 0;
     /* anisotropy only where the game asked for linear minification: point-sampled textures (UI, lookup tables) keep
      * their exact texels. Screen-aligned reads (post-processing, 2D) have an isotropic footprint and are unaffected. */
-    if (V.aniso > 1 && si.minFilter == VK_FILTER_LINEAR) { si.anisotropyEnable = VK_TRUE; si.maxAnisotropy = V.aniso; }
+    if (aniso > 1 && si.minFilter == VK_FILTER_LINEAR) { si.anisotropyEnable = VK_TRUE; si.maxAnisotropy = (float)aniso; }
     VkSampler s; VKCHECK(vkCreateSampler(V.dev, &si, 0, &s));
     V.samplers[key] = s;
     return s;
@@ -1251,6 +1298,18 @@ bool retire_front(bool scene_thread) {
     if (!scene_thread) sync_wait_ns += t1 - t0;
     else if (perf()) P.wait += t1 - t0;
     VKCHECK(vkResetFences(V.dev, 1, &sl.fence));
+    if (sl.ts) {                        /* NOVA_PERF: this scene's GPU span, and the union of spans (busy time) */
+        sl.ts = false;
+        uint64_t q[3];
+        if (vkGetQueryPoolResults(V.dev, V.tsq, 3 * idx, 3, sizeof q, q, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && q[2] >= q[0]) {
+            static uint64_t last_end;
+            uint64_t a = (uint64_t)(q[0] * V.ts_ns), b = (uint64_t)(q[2] * V.ts_ns), m = (uint64_t)(q[1] * V.ts_ns);
+            P.gpu_sum += b - a; P.gpu_n++;
+            auto &g = P.gpu_by[(uint64_t)sl.ts_w | (uint64_t)sl.ts_h << 16 | (uint64_t)sl.ts_addr << 32];
+            g[0] += b - a; g[1] += b > m ? b - m : 0; g[2]++; g[3] += sl.ts_draws;
+            if (b > last_end) { P.gpu_busy += b - std::max(a, last_end); last_end = b; }
+        }
+    }
     for (auto &im : sl.trash) destroy_image(im);
     sl.trash.clear();
     if (sl.wb.rb) write_back(sl);
@@ -1292,6 +1351,15 @@ void sync_range(uint32_t addr, uint32_t size) {
  * stride, no mip chain, not the surface being rendered). The texture's swizzle becomes the view's component mapping:
  * Swz gives, for each output R,G,B,A, the texel field (from the LSB; = byte) or a constant 0/1, and the image stores
  * field i as component i (R8G8B8A8, R8) or B,G,R,A (B8G8R8A8, the ARGB surfaces). 0 = no match: decode guest memory. */
+static VkFormat srgb_twin(VkFormat f) {
+    return f == VK_FORMAT_B8G8R8A8_UNORM ? VK_FORMAT_B8G8R8A8_SRGB : f == VK_FORMAT_R8G8B8A8_UNORM ? VK_FORMAT_R8G8B8A8_SRGB :
+           f == VK_FORMAT_R8_UNORM ? VK_FORMAT_R8_SRGB : VK_FORMAT_UNDEFINED;
+}
+static bool surf_mutable() {   /* NOVA_GXM_MUTABLE=0: surfaces get no sRGB views (gamma textures over them are decoded from guest memory) */
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("NOVA_GXM_MUTABLE"); on = !(e && *e == '0'); }
+    return on;
+}
 VkImageView surface_view(const uint32_t *t, uint32_t *scale) {
     if (!V.surf_cache || V.surfs.empty()) return 0;
     const uint32_t addr = t[2], w = ((t[1] >> 12) & 0xFFF) + 1, h = (t[1] & 0xFFF) + 1;
@@ -1322,7 +1390,8 @@ VkImageView surface_view(const uint32_t *t, uint32_t *scale) {
     for (int c = 0; c < 4; c++) m[c] = z.s[c] == 4 ? VK_COMPONENT_SWIZZLE_ZERO : z.s[c] == 5 ? VK_COMPONENT_SWIZZLE_ONE : field[z.s[c]];
     VkFormat vf = sf->im.fmt;
     if (tex_gamma(t)) {
-        vf = vf == VK_FORMAT_B8G8R8A8_UNORM ? VK_FORMAT_B8G8R8A8_SRGB : vf == VK_FORMAT_R8G8B8A8_UNORM ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8_SRGB;
+        if (!sf->mutable_) return 0;
+        vf = srgb_twin(vf);
         VkFormatProperties fp; vkGetPhysicalDeviceFormatProperties(V.pd, vf, &fp);
         if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) return 0;
     }
@@ -1447,6 +1516,16 @@ ShaderInfo *get_shader(uint32_t gxp, uint64_t gxp_h, const shader::Hints &hints,
     char name[32]; snprintf(name, sizeof name, "%016llx", (unsigned long long)gxp_h);
     auto gen = shader::convert_gxp(prog, name, V.features, shader::Target::SpirVVulkan, hints);
     if (gen.spirv.empty()) { LOG("gxm_vk: shader %s failed to translate", name); slot = std::move(si); return slot.get(); }
+    if (const char *fsp = getenv("NOVA_GXM_FS_SPV"); fsp && prog.is_fragment()) {   /* experiment: replace every fragment shader */
+        if (FILE *f = fopen(fsp, "rb")) {
+            std::vector<uint32_t> w(65536); w.resize(fread(w.data(), 4, w.size(), f)); fclose(f);
+            if (!w.empty()) gen.spirv = std::move(w);
+        }
+    }
+    if (const char *dir = getenv("NOVA_GXM_SPV")) {     /* the SPIR-V as used (with this draw's hints): <dir>/<gxp>_<key>.spv */
+        char path[512]; snprintf(path, sizeof path, "%s/%s_%016llx.spv", dir, name, (unsigned long long)key);
+        if (FILE *f = fopen(path, "wb")) { fwrite(gen.spirv.data(), 4, gen.spirv.size(), f); fclose(f); }
+    }
     VkShaderModuleCreateInfo mi{ VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
     mi.codeSize = gen.spirv.size() * 4; mi.pCode = gen.spirv.data();
     VKCHECK(vkCreateShaderModule(V.dev, &mi, 0, &si->mod));
@@ -1641,8 +1720,18 @@ void scene_begin(const GxmScene *s) {
         { std::lock_guard<std::mutex> lk(qm); sfp = &V.surfs[fnv(key, sizeof key)]; }
         Surf &sf = *sfp;
         if (!sf.im.img) {
+            /* Mutable only between the format and its sRGB twin (the gamma views of surface_view), declared in a format list:
+             * MoltenVK then leaves out Metal's pixel-format-view usage, which would turn off the GPU's lossless compression
+             * of the surface (end-of-scene blits and readback ~1 ms per frame slower at 4x, RESEARCH.md §41). */
+            VkFormat twin = srgb_twin(cf);
+            VkFormat fl[2] = { cf, twin };
+            VkImageFormatListCreateInfo fli{ VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO };
+            fli.viewFormatCount = 2; fli.pViewFormats = fl;
+            const bool mut = surf_mutable() && twin != VK_FORMAT_UNDEFINED;
             Image im = make_image(sw, sh, cf, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
-                                  VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT, lvl + 1, 1, VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT);
+                                  VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT, lvl + 1, 1, mut ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0,
+                                  mut ? &fli : nullptr);
+            sf.mutable_ = mut;
             sf.att = im.view;
             if (lvl) {                  /* the attachment is level 0 alone */
                 VkImageViewCreateInfo vi{ VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
@@ -1668,8 +1757,7 @@ void scene_begin(const GxmScene *s) {
      * across scenes and always stored, so a scene whose surface has force-load set starts from the previous scene's
      * depth and stencil instead of the background values (NOVA_GXM_DEPTH_LOAD=0: always cleared, the old behaviour).
      * Guest memory is not written: nothing in this game reads depth from the CPU or as a texture (not seen so far). */
-    static int depth_load_on = -1;
-    if (depth_load_on < 0) { const char *e = getenv("NOVA_GXM_DEPTH_LOAD"); depth_load_on = !(e && *e == '0'); }
+    const bool depth_load_on = gxm_vk_get_option(GXM_OPT_DEPTH_LOAD);   /* settings menu: from the next scene on */
     uint64_t dk = ck;
     bool force_load = false;
     if (s->depth_surface) {
@@ -1680,9 +1768,18 @@ void scene_begin(const GxmScene *s) {
     Image &di = V.depths[dk];
     if (!di.img) di = make_image(sw, sh, V.depth_fmt, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
     bool load = depth_load_on && force_load && V.depth_stored.count(dk);
-    if (force_load && !load) ONCE("gxm_vk: depth force-load of a surface never rendered (or NOVA_GXM_DEPTH_LOAD=0): cleared to the background values");
-    V.depth_stored[dk] = V.scene_no;
-    V.rp = render_pass(cf, load);
+    if (force_load && !load) ONCE("gxm_vk: depth force-load of a surface never rendered or stored (or NOVA_GXM_DEPTH_LOAD=0): cleared to the background values");
+    /* Depth is stored for every scene (default), so any force-load finds the previous scene's depth. With
+     * NOVA_GXM_DEPTH_STORE=0 it is stored only for surfaces some scene has force-loaded; the first force-load of a
+     * surface then finds nothing and clears. Storing always costs nothing measurable at 4x on the M1 (RESEARCH.md §42). */
+    if (depth_load_on && force_load && !V.depth_wanted.count(dk)) {
+        V.depth_wanted[dk] = true;
+        if (g_trace) LOG("gxm_vk: depth surface %08x force-loaded: its depth is stored from now on", s->depth_data);
+    }
+    static const bool store_all = !(getenv("NOVA_GXM_DEPTH_STORE") && *getenv("NOVA_GXM_DEPTH_STORE") == '0');
+    const bool store = depth_load_on && (store_all || V.depth_wanted.count(dk));
+    if (store) V.depth_stored[dk] = V.scene_no; else V.depth_stored.erase(dk);
+    V.rp = render_pass(cf, load, store);
     V.color = &ci; V.depth = &di;
     VkImageView fbv[2] = { V.surf ? V.surf->att : ci.view, di.view };
     uint64_t fk = fnv(fbv, sizeof fbv, (uint64_t)V.rp_compat);
@@ -1698,6 +1795,10 @@ void scene_begin(const GxmScene *s) {
 
     begin_cmd(V.up_cb);
     begin_cmd(V.cb);
+    if (V.tsq) {
+        vkCmdResetQueryPool(V.up_cb, V.tsq, 3 * V.cur, 3);
+        vkCmdWriteTimestamp(V.up_cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, V.tsq, 3 * V.cur);
+    }
     /* guest colour surface -> image, unless the cached image is already the surface's latest contents */
     bool reuse = false;
     if (Surf *sf = V.surf) {
@@ -1783,6 +1884,7 @@ void scene_begin(const GxmScene *s) {
 
 void scene_end() {
     vkCmdEndRenderPass(V.cb);
+    if (V.tsq) vkCmdWriteTimestamp(V.cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, V.tsq, 3 * V.cur + 1);   /* NOVA_PERF: draws done */
     const uint32_t bpp = V.color_bpp, lvl = V.surf ? V.surf->levels - 1 : 0;
     if (lvl) {                          /* scaled: box-filter level 0 down to the native size, one 2:1 step per level */
         const uint32_t sw = V.w * V.S, sh = V.h * V.S;
@@ -1812,6 +1914,10 @@ void scene_end() {
     /* uploads recorded during the scene must complete before the draws */
     VkMemoryBarrier mb{ VK_STRUCTURE_TYPE_MEMORY_BARRIER }; mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
     vkCmdPipelineBarrier(V.up_cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, 0, 0, 0);
+    if (V.tsq) {
+        vkCmdWriteTimestamp(V.cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, V.tsq, 3 * V.cur + 2);
+        Slot &t = V.slots[V.cur]; t.ts = true; t.ts_w = V.w; t.ts_h = V.h; t.ts_S = V.S; t.ts_addr = V.sc.color_data;
+    }
     VKCHECK(vkEndCommandBuffer(V.up_cb));
     VKCHECK(vkEndCommandBuffer(V.cb));
     VkCommandBuffer cbs[2] = { V.up_cb, V.cb };
@@ -2122,7 +2228,7 @@ bool draw(const GxmState *st, uint32_t prim, uint32_t itype, uint32_t indices, u
      * across the ground as long dark streaks (RESEARCH.md §35). Metal has no wide lines, so at S > 1 a line draw is
      * repeated S x S times with the viewport shifted by sub-pixel steps, covering the whole guest pixel. Only without
      * blending or stencil, where drawing a pixel twice gives the same result. NOVA_GXM_WIDE_LINES=0 turns it off. */
-    static const bool wide_lines = [] { const char *e = getenv("NOVA_GXM_WIDE_LINES"); return !(e && *e == '0'); }();
+    const bool wide_lines = gxm_vk_get_option(GXM_OPT_WIDE_LINES);
     if (wide_lines && V.S > 1 && k.topology == VK_PRIMITIVE_TOPOLOGY_LINE_LIST && !fp->has_blend && !k.stencil_test) {
         for (uint32_t j = 0; j < V.S; j++)
             for (uint32_t i = 0; i < V.S; i++) {
@@ -2173,11 +2279,9 @@ bool draw(const GxmState *st, uint32_t prim, uint32_t itype, uint32_t indices, u
 struct HeldDraw { GxmState st; uint32_t prim, it, idx, n, inst; };
 static std::vector<HeldDraw> held;
 static pthread_t scene_owner;
-static bool defer_draws() {
-    static int on = -1;
-    if (on < 0) { const char *e = getenv("NOVA_GXM_DEFER"); on = !(e && *e == '0'); }
-    return on != 0;
-}
+/* latched at BeginScene, so a change in the settings menu never splits one scene between held and immediate draws */
+static bool defer_scene = true;
+static bool defer_draws() { return defer_scene; }
 static void draw_held() {
     PerfScope ph_(&P.held);
     for (auto &d : held) draw(&d.st, d.prim, d.it, d.idx, d.n, d.inst);
@@ -2185,13 +2289,14 @@ static void draw_held() {
 }
 static std::atomic<int> shared_state;  /* 0 not yet, 1 shared init done, 2 refused */
 extern "C" void gxm_backend_begin_scene(const GxmScene *s) {
-    if (!V.init && !getenv("NOVA_HEADLESS"))     /* let the presenter create the shared device first (scale switchable by F2) */
+    if (!V.init && !getenv("NOVA_HEADLESS"))     /* let the presenter create the shared device first (scale switchable from the settings menu) */
         for (int i = 0; i < 500 && !shared_state; i++) usleep(10000);
     V.m.lock();
     scene_owner = pthread_self();
     if (!V.init) vk_init();
     if (V.disabled) return;
     held.clear();
+    defer_scene = gxm_vk_get_option(GXM_OPT_DEFER);
     if (perf() && P.last_end) P.outside += now_ns() - P.last_end;
     scene_begin(s);
 }
@@ -2218,7 +2323,7 @@ extern "C" void gxm_backend_describe(char *out, unsigned cap) {
     if (V.disabled) { snprintf(out, cap, "GXM: null backend (Vulkan disabled)"); return; }
     const uint32_t srgb_probe[4] = { 1u << 25 };          /* a texture word 0 with a gamma mode */
     const char *e = getenv("NOVA_GXM_SURFCACHE");
-    snprintf(out, cap, "GXM: Vulkan, %s draws, sRGB tex %s, surface cache %s, %ux internal, %s scenes", defer_draws() ? "deferred" : "immediate",
+    snprintf(out, cap, "GXM: Vulkan, %s draws, sRGB tex %s, surface cache %s, %ux internal, %s scenes", gxm_vk_get_option(GXM_OPT_DEFER) ? "deferred" : "immediate",
              tex_gamma(srgb_probe) ? "on" : "off", e && *e == '0' ? "off" : "on", scale_cfg(), V.nslots > 1 ? "async" : "sync");
 }
 
@@ -2229,6 +2334,13 @@ extern "C" uint32_t gxm_vk_toggle_scale(void) {
     scale_now.store(next);
     return next;
 }
+extern "C" void gxm_vk_set_scale(uint32_t s) {
+    s = s >= 4 ? 4 : s >= 2 ? 2 : 1;
+    scale_cfg();                                       /* parse NOVA_SCALE first, so it cannot overwrite this */
+    if (s > 1) scale_hi.store(s);                      /* the NOVA_INPUT "scale" step toggles between 1x and this */
+    scale_now.store(s);
+}
+extern "C" float gxm_vk_aniso_max(void) { return V.init ? V.aniso_max : 0; }
 extern "C" int gxm_vk_init_shared(const char *const *iext, uint32_t niext, GxmVkSurfaceFn make_surface, void *ud, VkSurfaceKHR *surf, GxmVkShared *out) {
     std::lock_guard<std::mutex> lk(V.m);
     if (V.init) { shared_state = 2; return 0; }
@@ -2266,6 +2378,7 @@ extern "C" void gxm_vk_display_copy(const void *token, VkCommandBuffer cb, VkIma
     barrier_lv(cb, sf.im.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 1);
 }
 extern "C" uint64_t display_flip_count(void);
+extern "C" unsigned display_fps_target(void);
 static void perf_report() {
     uint64_t t = now_ns();
     P.last_end = t;
@@ -2283,7 +2396,21 @@ static void perf_report() {
         (fl - P.flips0) / sec, P.scenes / sec, P.draws / sec, P.begin / ms, P.upload / ms, (unsigned long long)P.uploads_skipped,
         P.held / ms, P.tex / ms, P.submit / ms, P.wait / ms, P.wb / ms, P.outside / ms, (unsigned long long)P.rtt,
         sync_calls.exchange(0) / sec, sync_wait_ns.exchange(0) / ms);
-    LOG("perf: scene thread CPU %.0f ms per s (%.1f ms per frame)", cpu_ns / ms, fl > P.flips0 ? cpu_ns / 1e6 / (fl - P.flips0) : 0.0);
+    LOG("perf: scene thread CPU %.0f ms per s (%.1f ms per frame), game frame-rate target %u", cpu_ns / ms,
+        fl > P.flips0 ? cpu_ns / 1e6 / (fl - P.flips0) : 0.0, display_fps_target());
+    if (V.tsq && P.gpu_n)
+        LOG("perf: GPU busy %.0f ms per s (%.1f ms per frame), %.2f ms per scene on average", P.gpu_busy / ms,
+            fl > P.flips0 ? P.gpu_busy / 1e6 / (fl - P.flips0) : 0.0, P.gpu_sum / 1e6 / P.gpu_n);
+    if (V.tsq && P.gpu_n) {
+        std::string l;
+        for (auto &[k, v] : P.gpu_by) {
+            char b[160]; snprintf(b, sizeof b, "  %08x %ux%u: %.0f ms/s (%.0f scenes/s, %.2f ms each, end of scene %.2f, %.0f draws)", (unsigned)(k >> 32),
+                                  (unsigned)(k & 0xFFFF), (unsigned)(k >> 16 & 0xFFFF), v[0] / ms, v[2] / sec, v[0] / 1e6 / v[2], v[1] / 1e6 / v[2],
+                                  (double)v[3] / v[2]);
+            l += b;
+        }
+        LOG("perf: GPU by target:%s", l.c_str());
+    }
     LOG("perf: texture re-decodes/s new %.0f, transfer %.0f, periodic %.0f (%.1f MB/s), surface-written %.0f (%.1f MB/s); "
         "%.0f/s changed; decode %.0f ms, hash %.0f ms per s",
         P.why[0] / sec, P.why[1] / sec, P.why[2] / sec, P.why_bytes[2] / sec / 1e6, P.why[3] / sec, P.why_bytes[3] / sec / 1e6,
@@ -2293,7 +2420,7 @@ static void perf_report() {
 }
 extern "C" void gxm_backend_end_scene(const GxmScene *s) {
     (void)s;
-    if (!V.disabled && V.in_scene) { uint64_t d0 = V.draws; draw_held(); scene_end(); P.draws += V.draws - d0; }
+    if (!V.disabled && V.in_scene) { uint64_t d0 = V.draws; draw_held(); V.slots[V.cur].ts_draws = (uint32_t)(V.draws - d0); scene_end(); P.draws += V.draws - d0; }
     if (perf()) perf_report();
     V.m.unlock();
 }

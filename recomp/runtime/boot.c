@@ -392,6 +392,7 @@ static void main_body(GThread *t) {
 }
 
 int main(int argc, char **argv) {
+    { void settings_load(void); settings_load(); }   /* out/settings.env (F3 menu), before anything reads NOVA_* */
     g_trace = getenv("NOVA_TRACE") ? atoi(getenv("NOVA_TRACE")) : 0;      /* 1: HLE log, 2: + every import call */
     if (argc > 1 && !strcmp(argv[1], "--trace")) g_trace = g_trace > 1 ? g_trace : 1;
     rt_time_us();

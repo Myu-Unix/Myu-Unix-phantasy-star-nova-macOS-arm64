@@ -110,11 +110,13 @@ static Player *get(uint32_t h) {
     return p;
 }
 
-static int movies_on(void) {
-    static int on = -1;
-    if (on < 0) { const char *e = getenv("NOVA_MOVIES"); on = !(e && *e == '0'); }
-    return on;
+static int movies_flag = -1;                     /* settings menu: applies to the next movie (checked at sceAvPlayerInit) */
+int avplayer_movies_on(void) {
+    if (movies_flag < 0) { const char *e = getenv("NOVA_MOVIES"); movies_flag = !(e && *e == '0'); }
+    return movies_flag;
 }
+void avplayer_set_movies(int on) { movies_flag = on != 0; }
+#define movies_on avplayer_movies_on
 
 /* guest call with up to 5 arguments (the 5th on the stack); returns r0 | r1 << 32 */
 static uint64_t gcall(Cpu *c, uint32_t fn, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4) {

@@ -140,7 +140,17 @@ unsigned display_fps_target(void) {
     uint32_t o = ld32(0x82474314u);
     return o ? ld32(o + 0xCC) : 0;
 }
+/* settings menu (settings.h): 60 or 30, written into the timing object at once (the limiter reads it every frame) and
+ * used by rt_target_fps if the game has not created that object yet */
+static int fps_menu = -1;
+void display_set_fps_target(unsigned fps) {
+    fps_menu = fps < 15 ? 15 : fps > 60 ? 60 : (int)fps;
+    uint32_t o = ld32(0x82474314u);
+    if (o) st32(o + 0xCC, (uint32_t)fps_menu);
+    rt_log("frame-rate target: %d fps (settings menu)", fps_menu);
+}
 uint32_t rt_target_fps(uint32_t game) {
+    if (fps_menu > 0) return (uint32_t)fps_menu;
     const char *e = getenv("NOVA_FPS");
     int v = e && *e ? atoi(e) : 60;
     if (v <= 0) { rt_log("frame-rate target: %u fps (game default)", game); return game; }

@@ -5,6 +5,9 @@
 #   ./start.sh --build         rebuild (relift + recompile changed chunks), then run
 #   ./start.sh --trace         any other arguments are passed to nova (--trace = HLE log)
 #
+# Settings: F3 opens the settings menu; its Save writes out/settings.env (NOVA_*=value lines, read at every launch,
+# also by build/Nova.app). A variable set in the environment wins over the file.
+#
 # Environment (all optional):
 #   NOVA_HEADLESS=1     no window (vblank clock and guest still run)
 #   NOVA_TRACE=N        1 HLE log, 2 + every import call, 3 + guest call chain per import
@@ -31,12 +34,22 @@
 #   NOVA_GXM_SURFCACHE=0  no surface cache (upload/decode render targets from guest memory every scene, RESEARCH.md §27)
 #   NOVA_SCALE=1        native internal resolution; default 2 (rendered at 1920x1088, shown from the GPU), or 4 (RESEARCH.md §31);
 #                       NOVA_SCALE_NATIVE=240x136,... keeps those surface sizes at 1x; NOVA_SCALE_SURFACE_LOD=0 plain sampling;
-#                       F2 switches between 1x and this scale (2x when started at 1x) while running
+#                       the F3 menu changes it while running
 #   NOVA_GXM_MSAA=0     map a 4X MSAA render target 1:1 onto its sample-sized surface (the old, wrong particle placement; RESEARCH.md §34)
 #   NOVA_GXM_ASYNC=0    synchronous scenes (wait for the GPU at every EndScene); default 3 scenes in flight (RESEARCH.md §32)
 #   NOVA_PERF=1         log the game FPS and where the GXM scene thread's time goes, every 5 s
+#   NOVA_SHADER_FASTPACK=0  exact Vita f16 packing in translated shaders (about twice the GPU time at 4x); =1 plain
+#                       conversion; default 2: clamp to +-65504, then convert (RESEARCH.md §42; also in the F3 menu)
+#   NOVA_GXM_DEPTH_STORE=0  store depth only for surfaces already force-loaded (default: every scene, RESEARCH.md §42)
+#   NOVA_GXM_SPV=dir    write each shader module as created (<gxp fnv>_<key>.spv); NOVA_GXM_FS_SPV=f.spv replaces all
+#                       fragment shaders (cost experiment)
 #   NOVA_ANISO=0        no anisotropic filtering (default 16x; 2/4/8 cap it; RESEARCH.md §39)
 #   NOVA_FPS=30         the game's own 30 fps cap (default here: 60, RESEARCH.md §30)
+#   NOVA_VOLUME=0..100  master volume (default 100)
+#   NOVA_FULLSCREEN=1   start in fullscreen (Cmd+F toggles it)
+#   NOVA_MOVIES=0       skip the game's movies
+#   NOVA_OVERLAY=0|2    start with the overlay hidden / detailed (also in the F3 menu)
+#   NOVA_GXM_WIDE_LINES=0 / NOVA_GXM_DEPTH_LOAD=0 / NOVA_GXM_MIPS=0  rendering fixes off (RESEARCH.md §35, §28)
 #   NOVA_LANG=original  the copy's own text; default: the English overlay in out/lang/en/ when built (tools/localize_en.sh, RESEARCH.md §38)
 #   NOVA_GXM_SRGB=0     ignore the textures' gamma (sRGB) modes (default: sampled as sRGB, RESEARCH.md §22)
 #   NOVA_HEAPLOG=1      record the game heap's allocations/frees with call chains; the report at a bad call then
@@ -47,6 +60,7 @@
 #
 # Controls: arrows = d-pad, Z cross, X circle, A square, S triangle, Q/W = L/R, Enter start,
 #           Backspace select, mouse = front touch panel; gamepads work through SDL3.
+#           F3 settings menu (overlay, internal resolution and the rest), Cmd+F fullscreen.
 #           While the game's keyboard (SceIme) is open, keys type text instead: Enter = OK, Esc = close.
 set -e
 cd "$(dirname "$0")"

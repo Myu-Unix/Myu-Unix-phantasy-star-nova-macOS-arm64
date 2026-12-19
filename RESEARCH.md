@@ -1,6 +1,7 @@
 # Phantasy Star Nova (PCSG00351): `eboot.bin` research
 
 Status (2026-12-18):
+- **Shader cost at 4x** (§42, 2026-12-19): the f16 pack emulation in the translated fragment shaders is about half of all GPU time. The fast pack (`NOVA_SHADER_FASTPACK=2`, now the default; `=0` restores the exact emulation) takes 4x from 16.3 to 9.4 ms of GPU per frame and from 30 to ~56 fps in the base. F1/F2 are gone: F3's menu covers the overlay and the internal resolution.
 - **English text from the Project Nativ fork's localization** (§38): `tools/localize_en.sh` builds an English patch-archive overlay from this Arks-Layer copy into `out/lang/en/`, served over app0 by the VFS (`NOVA_LANG=original` for the copy's own text). Movies keep the fan's subtitles.
 - Initial triage is done.
 - The boot path and the runtime architecture are decompiled (§10–11).
@@ -686,7 +687,7 @@ So no other §24-class sp imbalance exists in any lifted module.
 
 ## 26. Debug overlay (F1) (2026-12-16)
 
-`present.c` draws an overlay in the top-left corner. F1 cycles it through compact (one line: game FPS / target and internal resolution; the default), detailed (the 4 lines below) and hidden; `NOVA_OVERLAY=0` starts it hidden, `NOVA_OVERLAY=2` detailed. Glyphs are 2 guest pixels per font pixel (12x18 cells at 960x544, times the internal resolution; it was 1 from 2026-12-18 to 2026-12-19, back to 2 for readability). The compact line ends in a small grey `PRESS F1` hint at half the glyph scale, on the line's baseline, so the menu can be found. It is drawn on the CPU into the presenter's staging copy of the frame, never into guest memory, before the upload, so it scales with the picture. The font is a built-in 5x7 bitmap, upper case only.
+`present.c` draws an overlay in the top-left corner. F1 cycles it through compact (one line: game FPS / target and internal resolution; the default), detailed (the 4 lines below) and hidden; `NOVA_OVERLAY=0` starts it hidden, `NOVA_OVERLAY=2` detailed. Glyphs are 2 guest pixels per font pixel (12x18 cells at 960x544, times the internal resolution; it was 1 from 2026-12-18 to 2026-12-19, back to 2 for readability). The compact line ends in a small grey hint at half the glyph scale, on the line's baseline, so the menus can be found (`PRESS F1` until 2026-12-19, now `F3: SETTINGS`, §40). It is drawn on the CPU into the presenter's staging copy of the frame, never into guest memory, before the upload, so it scales with the picture. The font is a built-in 5x7 bitmap, upper case only.
 - **FPS**: the game's frame rate, as `sceDisplaySetFrameBuf` calls per second (`display_flip_count()`), sampled every 0.5 s, and the frame-rate target in force (`display_fps_target()`: the timing object's `+0xCC`, §30). Next to it: GXM scenes per second (`sceGxmEndScene`, `gxm_scene_count()`).
 - **Rendering path**: from `gxm_backend_describe()`. Either the Vulkan backend with deferred or immediate draws, sRGB textures on or off and the surface cache on or off (`NOVA_GXM_DEFER`, `NOVA_GXM_SRGB`, `NOVA_GXM_SURFCACHE`, §27), or the null backend (`NOVA_GXM_BACKEND=0`, or no Vulkan device).
 - **Present**: the presentation path (framebuffer copy + Vulkan blit), the guest framebuffer size, the swapchain size and the presenter's rate.
@@ -1026,3 +1027,70 @@ missing UI texture affects.
 - Cost: none measurable. Base, 60 fps target, `NOVA_PERF=1`: off 58.6–59.4 fps, GPU wait 226–228 ms/s; 16x 56.1–58.3 fps, GPU wait 199–227 ms/s (run-to-run noise is of that order).
 - At `NOVA_SCALE=4`, same walk: off 54.7–55.7 fps, GPU wait 264–275 ms/s; 16x 54.6–57.7 fps (one 46.4 window), GPU wait 239–312 ms/s. At most ~10% more GPU time, and the frame rate holds. (4x itself now runs at ~55 fps headless on the M1, against ~20 before async scenes, §31.)
 - Not checked: the field, fights, character creation, movies (YUV textures use linear filtering but are screen-aligned).
+
+## 40. Settings menu (F3, Dear ImGui) and the settings file (2026-12-19)
+
+**What.** F3 opens a Dear ImGui window (`menu.cpp`; ImGui v1.93.1, MIT, fetched by `third_party/fetch_deps.sh`, built by `recomp/full.mk`) over the game picture. Save writes `out/settings.env` (`settings.c`): one `NOVA_*=value` per line, read at the top of `main()` before anything reads the environment, so every option the menu cannot change live still comes from the file at the next launch. A variable set in the environment at launch wins over the file (the menu marks it `(env)`). Save replaces its own keys in place and keeps any other line.
+
+**Drawing.** The presenter clears and blits into the swapchain image as before; with the menu open, one render pass (load, store, `TRANSFER_DST` → `PRESENT_SRC`) then draws ImGui (`menu_record`, inside the presenter's queue lock, which also covers ImGui's font-atlas upload on the shared queue). Image views and framebuffers follow the swapchain (`menu_swapchain_release` / `menu_swapchain` in `create_swapchain`). ImGui is initialised on the first F3, so a run that never opens the menu does not touch it. While the pointer is over the menu, mouse buttons do not reach the game's touch panel; the keyboard and gamepad still drive the game.
+
+**Live settings** (all take effect at once or from the next GXM scene):
+- Internal resolution 1x/2x/4x (`gxm_vk_set_scale`; F2 then toggles between 1x and the last higher value). Needs the presenter on the backend's device.
+- Frame rate 60/30: written straight into the timing object's target (`+0xCC`, §30), which the limiter reads every frame (`display_set_fps_target`).
+- Overlay mode (F1), fullscreen (also Cmd+F, `NOVA_FULLSCREEN=1` at start), master volume (`SDL_SetAudioDeviceGain`, new `NOVA_VOLUME`), movies on/off (from the next `sceAvPlayerInit`).
+- Anisotropic filtering off/2/4/8/16: the device now always enables `samplerAnisotropy` when it exists, and the level is part of the sampler cache key, so a change makes new samplers while scenes in flight keep the old ones.
+- Deferred draws (latched at BeginScene, so a scene is never split), wide lines (§35), depth force-load (§28): `gxm_vk_get_option` / `gxm_vk_set_option`, atomics that start from their `NOVA_*` variable.
+
+**After restart only** (written to the file): mipmaps, sRGB textures, surface cache, scenes in flight, text language. They shape the texture and surface caches, or files mounted at boot.
+
+**Checked (windowed runs, scripted with the new `NOVA_INPUT` steps `<vb>:menu` and `<vb>:fullscreen`):** the menu opens and closes repeatedly, survives F2-style resolution switches and fullscreen on/off (swapchain recreated) while open, with no Vulkan error or crash. `settings.c` unit-tested on a hand-written file: `export`, spaces round `=`, quotes, a duplicate key (the later wins), the environment winning, in-place save keeping comments and other keys, a fresh file. A launch with `NOVA_ANISO=4` in the file logs `anisotropic filtering on (4x)`. **Not checked:** clicking each control in the menu, and how it looks; there is no screenshot path for the swapchain image (`screencapture` lacks permission here).
+
+## 41. Performance at 4x: where the GPU time goes (2026-12-19)
+
+User report: standing still in the plaza, 4x does not hold 60 fps, and 2x is not a locked 60 either. Measured headless in the base (save `lily_Lv5`, `NOVA_INPUT=2600:start,2700:start,3000:circle,3500:circle`, standing still), M1.
+
+**New in `NOVA_PERF=1`:** GPU timestamps per scene (a query pool of 3 per slot: start of the upload buffer, end of the render pass, end of the scene; read at retirement). Lines `GPU busy … ms per frame` (union of the scenes' spans) and `GPU by target:` (per colour surface: GPU ms per scene, of which end-of-scene work, i.e. the mip-chain blits and readback, and draws per scene). The scene-thread line also prints the game's live frame-rate target.
+
+**Findings.**
+- 4x runs at exactly 30 fps with the game's target still 60: the GPU needs ~17 ms per frame, just over the 16.7 ms budget, and a late frame waits for the next vblank. 4 scenes in flight (`NOVA_GXM_ASYNC=4`) changes nothing: it is GPU throughput.
+- Per frame at 4x, two 960×544 scenes are nearly all of it: the main 3D scene `90ce0080` (~177 draws) 9.2–9.5 ms, and the final composite into the rotating display buffer (`902a0100`/`9049e100`/`9069c100`, 72 draws: one full-screen post pass sampling the scene and the 120×68 bloom, then HUD sprites) 5.5–5.8 ms. Shadow map and bloom chain: ~1 ms together.
+- GPU ms per scene by scale: main scene 5.3 (1x) / 7.5 (2x) / 9.5 (4x); composite 0.95 / 2.5 / 5.8. The composite scales with pixels (fill-bound). The main scene barely does, so its cost is mostly per draw or per vertex, or the GPU clock is lower at light load (Apple GPUs clock down; at 1x the GPU is only ~42% busy), which makes the 1x per-scene numbers unreliable.
+- At every scale the scene thread waits ~300 ms per second on fences while the GPU is idle 40–60% of the time. Frames are a game-logic phase (GPU mostly idle) and then a render phase where CPU and GPU take turns; the ring of slots cannot fill the logic phase with GPU work.
+- Draw sizes in the main scene are ordinary (a few hundred to ~10,000 indices, one instance); nothing in the per-draw recording would split the Metal render pass.
+
+**Changes kept.**
+- **Surfaces no longer lose Metal's lossless compression:** cached colour surfaces were created with `VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT` alone, which MoltenVK turns into Metal's pixel-format-view usage. They now pass a `VkImageFormatListCreateInfo` with only the format and its sRGB twin (the only reinterpretation `surface_view` makes). End-of-scene work at 4x: main scene 0.93 → 0.37 ms, composite 0.95 → 0.49 ms; GPU per frame 16.9 → 16.1 ms. `NOVA_GXM_MUTABLE=0` drops the flag entirely (gamma textures over a surface are then decoded from guest memory). Not enough alone to reach 60 at 4x.
+- **Depth/stencil is stored only for surfaces some scene force-loads** (`depth_wanted`; `DONT_CARE` otherwise; nothing else reads depth, §28). The base never force-loads, so every depth store is skipped. No measurable change on the M1 (the GPU evidently handles those stores cheaply); kept as it is correct and saves bandwidth.
+
+**Not a cause:** the display queue's `gxm_backend_sync` (other threads wait ~9 ms per second in total); the game's frame-rate target (stays 60).
+
+**Next options for 4x at 60.** The GPU must come down to roughly 11–12 ms per frame at 4x, about 30% less, because the GPU cannot be kept busy through the game-logic phase. Candidates: (1) the translated shaders of the main scene and the composite's full-screen pass (investigated in §42: the f16 pack emulation was half the GPU time) (inspect the SPIR-V of the hottest ones for avoidable work: uniform reads through SSBOs, f16 pack/unpack emulation, the `surface_lod` path); (2) the composite's full-screen post pass at 4x; (3) frame structure: start the GPU earlier in the frame. 3x (between 2x and 4x, ~56% of 4x's pixels) needs a non-power-of-two mip chain and was set aside by the user.
+
+## 42. Translated shader cost: the f16 pack emulation (2026-12-19)
+
+Follow-up to §41, option (1). Same setup: base, save `lily_Lv5` (copied into a scratch run directory so the live save stays untouched), standing still, `NOVA_SCALE=4`, `NOVA_PERF=1`, headless, M1. Readings at ~100 s; run to run noise is about ±0.5 ms per scene.
+
+**Tooling (new, env-gated):**
+- `NOVA_GXM_SPV=<dir>` writes every shader module as the backend creates it, with that draw's hints: `<dir>/<gxp fnv>_<key>.spv`. The `<gxp fnv>` is the `vs`/`fs` hash printed by `NOVA_GXM_DEBUG`, so a draw log line leads straight to its SPIR-V (`spirv-dis`).
+- `NOVA_GXM_FS_SPV=<file.spv>` replaces every fragment shader with that module (entry `main_fs`, `out_color` at location 0). It is an experiment for bounding cost: a constant-colour shader shows what all fragment work costs together.
+- `NOVA_SHADER_FASTPACK=0|1|2` (`FeatureState::nova_f16_pack`, set by `gxm_vk.cpp` and `gxp2spv`; translator `usse_utilities.cpp`, PATCHES.md item 5): a lighter `pack2xF16`, see below. Default 2 since the user's in-game check.
+
+**What the hot shaders contain.** In the main scene, 22 of ~117 draws use fs `07702cf0725b7fa3`, 17 use `fbe70cfa…` and 10 use `818748cc…`. The composite's full-screen pass uses fs `11f4f66e0bfe880c`. USSE keeps most fragment values in f16 registers, and the translator stores them as packed halves in f32 bit patterns. Every f16 instruction becomes unpack → op → `pack2xF16`: `07702cf…` makes 18 pack and 28 unpack calls for a handful of real multiplies and FMAs, and `11f4f66e…` makes 20 and 34. `pack2xF16` is not a plain conversion. It reproduces the Vita's edge cases on the integer bits (a finite overflow gives ±65504, a NaN gives 0x7FFF with its sign): about 15 integer ops and selects on a uvec2 per call. Other overheads seen but not measured on their own: the `surface_lod` path (an LOD query, derivatives and a 4-tap average for each sample of a scaled surface; the composite does this for both its textures), and skinned vertex shaders reading bone matrices through the byte-addressed `fetchMemory` emulation (71 calls per vertex in `8e7c51d4…`, each two SSBO loads plus division and shift work).
+
+**Measurements (GPU ms per frame; main scene `90ce0080`, composite `902a0100`/…):**
+
+| run | GPU/frame | main scene | composite | game fps |
+|---|---|---|---|---|
+| baseline | 16.3 | 8.6 | 6.2 | 30 |
+| `NOVA_SCALE_SURFACE_LOD=0` | 15.7 | 8.7 | 5.5 | 30 |
+| `NOVA_SHADER_FASTPACK=1` (plain `packHalf2x16`) | 8.8 | 3.9 | 3.3 | ~58 |
+| `NOVA_SHADER_FASTPACK=2` (clamp to ±65504, then convert) | 9.4 | 4.4 | 3.4 | 56.5 |
+| `NOVA_GXM_FS_SPV=` constant colour (bound only, wrong image) | 5.4 | 2.5 | 1.2 | – |
+
+- Fragment work is about two thirds of the GPU time at 4x, and the pack fix-ups alone are about half of the GPU time. This also explains §41's puzzle that the main scene "barely scales with pixels": it was ALU-bound on the pack emulation.
+- `surface_lod` is worth only ~0.6 ms on the composite.
+- **Fidelity of mode 2:** frames at vblanks 5000 and 5200 against a baseline run: 94% of pixels within 2/255 (mean abs difference ~1/255). The larger differences are on the animated cube, the idle character and particles, which move between runs anyway. By eye the frames are the same. Mode 2 keeps the finite-overflow rule (±65504). It differs from the Vita only for NaN inputs (FClamp of a NaN is undefined) and for values in [65520, 65536), which give 65504 instead of infinity. Mode 1 gives infinity on any overflow.
+
+**Status:** the user checked mode 2 in game (2026-12-19, "works fine") and it is now **the default**. `NOVA_SHADER_FASTPACK=0` restores the exact emulation. The F3 menu offers it as "Shader half floats" under "After restart" (shaders are translated once and cached for the run). At the same time **F1 and F2 were removed**: the overlay mode and the internal resolution are set from the F3 menu, and F3 is the only function key. The `NOVA_INPUT` `scale` step still toggles the resolution in scripted runs. Next: the remaining ~4 ms between mode 2 and the constant-colour bound: drop pack/unpack round trips between instructions altogether (keep f16 registers as f32 inside a shader and round only where a value leaves it, a translator change with precision consequences), then `surface_lod` and the vertex `fetchMemory` path.
+
+**Depth stores revisited (2026-12-19).** The user saw an animation that looked changed and asked whether §41's selective depth store could be the cause, and whether depth matters for performance now. With the selective store, the *first* force-load of each depth surface found nothing stored and cleared, so an effect that force-loads rarely or on a new depth buffer would always be drawn wrong. The cost, measured at 4x with the fast pack, storing every scene's depth (`NOVA_GXM_DEPTH_STORE=1` then): 9.3 ms of GPU per frame against 9.2, which is noise. **Every scene stores depth again by default**; `NOVA_GXM_DEPTH_STORE=0` keeps the selective mode. The base still never force-loads (no trace line), so the animation is not explained yet: it depends on where it plays. The A/B switches are `NOVA_GXM_DEPTH_STORE=0` / `NOVA_GXM_DEPTH_LOAD=0`, `NOVA_SHADER_FASTPACK=0` and `NOVA_GXM_MUTABLE=0` (§41).
