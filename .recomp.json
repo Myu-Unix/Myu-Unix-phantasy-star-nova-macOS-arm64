@@ -1,0 +1,15 @@
+{
+  "$schema": "https://recomp.fyi/schema/v1.json",
+  "game": "Phantasy Star Nova",
+  "wikidata": "Q16267738",
+  "system": "PS Vita",
+  "type": "recomp",
+  "targets": ["macOS"],
+  "approach": "",
+  "original": {"region": "", "revision": "", "serial": "", "sha1": ""},
+  "launchers": [],
+  "maintainers": [],
+  "help": [],
+  "links": [],
+  "notes": "research project, source-only, build you own binary"
+}

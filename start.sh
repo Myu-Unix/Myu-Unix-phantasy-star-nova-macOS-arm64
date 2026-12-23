@@ -23,6 +23,8 @@
 #   NOVA_NET_ADDR=ip    ad hoc address reported to the game (default: first non-loopback IPv4)
 #   NOVA_NET_P2P_BASE=n UDP port = n + Vita vport for P2P sockets (default 0)
 #   NOVA_FBDUMP=600,..  write the displayed framebuffer at those vblanks to build/fb_<n>.ppm
+#   NOVA_STREAM=port    serve the presented frames (960x544 RGBA, header per frame) on http://127.0.0.1:port/ (stream.c);
+#                       read back from the GPU only while a client is connected
 #   NOVA_INPUT=2600:start,2800:circle,...  scripted input by vblank (RESEARCH.md §18 has the recipe
 #                       for the character creation); NOVA_SAVE_SLOT=n forces the savedata dialog's slot
 #   saves live in out/vfs/savedata0/ (delete it for a fresh start)

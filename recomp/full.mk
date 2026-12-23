@@ -7,6 +7,8 @@ RTFLAGS := -O2 -std=c11 -ffp-contract=off -Wall -Wno-unused-function -Irecomp/ru
 LIBS    := -L/opt/homebrew/lib -Wl,-rpath,/opt/homebrew/lib -lSDL3 -lMoltenVK
 # SceAvPlayer (hle_avplayer.c): Homebrew FFmpeg, H.264/AAC movie decoding
 LIBS    += -lavformat -lavcodec -lswresample -lavutil
+# NOVA_STREAM (stream.c): JPEG frames, static TurboJPEG from Homebrew jpeg-turbo
+LIBS    += /opt/homebrew/opt/jpeg-turbo/lib/libturbojpeg.a
 # GXM Vulkan backend (C++): links the vendored Vita3K shader translator (GPL-2.0-or-later, third_party/vita3k)
 V3K     := build/vita3k/libvita3k_shader.a
 SDK     := $(shell xcrun --show-sdk-path)

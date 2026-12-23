@@ -1,0 +1,487 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Process, thread, fiber — on the Vita and in the recompiler</title>
+<style>
+  :root {
+    --bg: #f7f6f3; --card: #ffffff; --fg: #1d1d1f; --muted: #6b6b70; --line: #d9d7d0;
+    --accent: #3a5ccc; --wall: #c0392b;
+    --c0: #3a7bd5; --c1: #2f9e6e; --c2: #d08a1c; --c3: #8c5ad8; --c4: #c94f7c; --c5: #2a9cb0; --c6: #7a8a2a; --c7: #a0603a;
+    --wait: #b9b6ad; --frozen: #e8e4da; --mono: ui-monospace, "SF Mono", Menlo, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #17171a; --card: #212126; --fg: #ececef; --muted: #9a9aa3; --line: #3a3a42;
+      --accent: #7f9cff; --wall: #ff6b5b; --wait: #5b5a55; --frozen: #2c2b30;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg);
+         font: 16px/1.55 -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif; }
+  main { max-width: 980px; margin: 0 auto; padding: 40px 24px 80px; }
+  h1 { font-size: 30px; margin: 0 0 6px; letter-spacing: -0.01em; }
+  h2 { font-size: 22px; margin: 48px 0 8px; }
+  h2 .n { color: var(--accent); margin-right: 8px; }
+  p { margin: 8px 0; max-width: 72ch; }
+  .lede { color: var(--muted); font-size: 17px; }
+  code { font-family: var(--mono); font-size: 0.88em; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 18px; margin: 16px 0; }
+  .cap { color: var(--muted); font-size: 14px; margin-top: 8px; }
+  svg { display: block; width: 100%; height: auto; }
+  svg text { font-family: -apple-system, BlinkMacSystemFont, sans-serif; fill: var(--fg); }
+  svg .mono { font-family: var(--mono); }
+  svg .muted { fill: var(--muted); }
+  .tabs { display: flex; gap: 6px; margin-bottom: 12px; flex-wrap: wrap; }
+  button { font: inherit; font-size: 14px; border: 1px solid var(--line); background: var(--bg); color: var(--fg);
+           padding: 6px 12px; border-radius: 8px; cursor: pointer; }
+  button.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button:disabled { opacity: 0.4; cursor: default; }
+  .legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: 13px; color: var(--muted); margin-top: 10px; }
+  .legend span::before { content: ""; display: inline-block; width: 12px; height: 12px; border-radius: 3px;
+                         margin-right: 5px; vertical-align: -1px; background: var(--sw); }
+  table { border-collapse: collapse; width: 100%; font-size: 14px; }
+  th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; }
+  td:first-child { font-weight: 600; white-space: nowrap; }
+
+  /* fiber stepper */
+  .stage { display: grid; grid-template-columns: 1fr 1fr 1.1fr; gap: 14px; }
+  @media (max-width: 760px) { .stage { grid-template-columns: 1fr; } }
+  .col h4 { margin: 0 0 6px; font-size: 14px; }
+  .col .sub { font-size: 12px; color: var(--muted); margin-bottom: 8px; min-height: 18px; }
+  .stack { border: 2px solid var(--line); border-radius: 8px; padding: 6px; min-height: 60px;
+           display: flex; flex-direction: column; gap: 4px; transition: border-color .25s; }
+  .frame { font-family: var(--mono); font-size: 12px; padding: 4px 8px; border-radius: 5px;
+           background: color-mix(in srgb, var(--fc) 18%, transparent); border-left: 4px solid var(--fc); }
+  .frame.top { box-shadow: 0 0 0 2px color-mix(in srgb, var(--fc) 55%, transparent); }
+  .frame.new { animation: pop .35s ease-out; }
+  @keyframes pop { from { transform: translateX(-8px); opacity: 0; } to { transform: none; opacity: 1; } }
+  .dim { opacity: 0.45; }
+  .label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .06em; margin: 8px 0 4px; }
+  .parked { background: var(--frozen); border-radius: 10px; padding: 8px; margin-bottom: 10px; }
+  .parked .t { font-size: 13px; font-weight: 600; margin-bottom: 4px; }
+  .step-cap { min-height: 72px; margin-top: 14px; padding: 12px 14px; border-radius: 8px;
+              background: color-mix(in srgb, var(--accent) 10%, transparent); border-left: 4px solid var(--accent); }
+  .controls { display: flex; gap: 8px; align-items: center; margin-top: 12px; }
+  .controls .pos { color: var(--muted); font-size: 13px; margin-left: 6px; }
+</style>
+</head>
+<body>
+<main>
+
+<h1>Process, thread, fiber</h1>
+<p class="lede">Three layers of "something that runs code", shown first as the PS Vita has them and then as the
+static recompiler has to rebuild them on macOS. Phantasy Star Nova uses all three.</p>
+
+<!-- ───────────────────────── 1. PROCESS ───────────────────────── -->
+<h2><span class="n">1</span>Process: an address space and the resources it owns</h2>
+<p>A process is mostly a <b>container</b>: a private virtual address space and the kernel resources tied to it
+(memory blocks, open files, semaphores, threads). It never runs code by itself; its threads do. The MMU keeps
+processes apart, so one can't read another's memory.</p>
+
+<div class="card">
+<svg viewBox="0 0 900 360" role="img" aria-label="Two processes with separate address spaces">
+  <defs>
+    <marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="var(--muted)"/></marker>
+    <pattern id="hatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+      <rect width="6" height="6" fill="none"/><line x1="0" y1="0" x2="0" y2="6" stroke="var(--wall)" stroke-width="3"/></pattern>
+  </defs>
+
+  <!-- game process -->
+  <rect x="10" y="20" width="560" height="330" rx="14" fill="none" stroke="var(--accent)" stroke-width="2"/>
+  <text x="28" y="46" font-weight="700" font-size="16">Game process (PCSG00351)</text>
+  <text x="28" y="66" font-size="12" class="muted">eboot.bin + libc.suprx + libfios2.suprx loaded into one address space</text>
+
+  <text x="30" y="96" font-size="12" class="muted">virtual address space</text>
+  <g font-size="12">
+    <rect x="30" y="104" width="230" height="42" rx="4" fill="var(--c0)" opacity=".22" stroke="var(--c0)"/>
+    <text x="40" y="122">code + rodata</text><text x="40" y="138" class="mono muted" font-size="11">0x81000000 (read-only)</text>
+    <rect x="30" y="148" width="230" height="30" rx="4" fill="var(--c5)" opacity=".22" stroke="var(--c5)"/>
+    <text x="40" y="168">data / bss <tspan class="mono muted" font-size="11">0x8246C000</tspan></text>
+    <rect x="30" y="180" width="230" height="52" rx="4" fill="var(--c1)" opacity=".22" stroke="var(--c1)"/>
+    <text x="40" y="202">heap (192 MiB)</text><text x="40" y="220" class="muted" font-size="11">game objects, every thread uses it</text>
+    <rect x="30" y="234" width="230" height="40" rx="4" fill="var(--c3)" opacity=".22" stroke="var(--c3)"/>
+    <text x="40" y="252">Aska_CDRAM, Aska_GxmMain</text><text x="40" y="268" class="muted" font-size="11">GPU-visible memory blocks</text>
+    <rect x="30" y="276" width="230" height="56" rx="4" fill="var(--c2)" opacity=".22" stroke="var(--c2)"/>
+    <text x="40" y="294">thread stacks</text>
+    <rect x="40" y="302" width="40" height="22" rx="3" fill="var(--c2)" opacity=".5"/>
+    <rect x="86" y="302" width="40" height="22" rx="3" fill="var(--c2)" opacity=".5"/>
+    <rect x="132" y="302" width="40" height="22" rx="3" fill="var(--c2)" opacity=".5"/>
+    <text x="182" y="318" class="muted" font-size="11">… one each</text>
+  </g>
+
+  <!-- threads -->
+  <text x="330" y="96" font-size="12" class="muted">threads (all share that memory)</text>
+  <g font-size="12">
+    <g transform="translate(330,108)">
+      <rect width="210" height="26" rx="13" fill="var(--c0)" opacity=".9"/><text x="14" y="17" fill="#fff" style="fill:#fff">main  (TaskSystem tick)</text></g>
+    <g transform="translate(330,140)">
+      <rect width="210" height="26" rx="13" fill="var(--c4)" opacity=".9"/><text x="14" y="17" style="fill:#fff">VSync</text></g>
+    <g transform="translate(330,172)">
+      <rect width="210" height="26" rx="13" fill="var(--c1)" opacity=".9"/><text x="14" y="17" style="fill:#fff">Aska ×20  (job workers)</text></g>
+    <g transform="translate(330,204)">
+      <rect width="210" height="26" rx="13" fill="var(--c2)" opacity=".9"/><text x="14" y="17" style="fill:#fff">Aska::RenderCallBack ×2</text></g>
+    <g transform="translate(330,236)">
+      <rect width="210" height="26" rx="13" fill="var(--c3)" opacity=".9"/><text x="14" y="17" style="fill:#fff">CRI FS / CRI Atom audio</text></g>
+  </g>
+  <path d="M325,190 C300,190 290,200 266,206" stroke="var(--muted)" fill="none" marker-end="url(#ar)" stroke-dasharray="4 3"/>
+  <rect x="330" y="280" width="210" height="52" rx="8" fill="none" stroke="var(--line)"/>
+  <text x="342" y="300" font-size="12">kernel objects</text>
+  <text x="342" y="318" font-size="11" class="muted">semaphores, event flags, files, …</text>
+
+  <!-- wall -->
+  <rect x="585" y="20" width="14" height="330" fill="url(#hatch)"/>
+  <text x="592" y="14" font-size="11" text-anchor="middle" style="fill:var(--wall)">MMU</text>
+
+  <!-- other process -->
+  <rect x="614" y="20" width="276" height="330" rx="14" fill="none" stroke="var(--line)" stroke-width="2"/>
+  <text x="632" y="46" font-weight="700" font-size="16">Another process</text>
+  <text x="632" y="66" font-size="12" class="muted">LiveArea shell, system services</text>
+  <rect x="632" y="104" width="120" height="120" rx="4" fill="var(--wait)" opacity=".3" stroke="var(--line)"/>
+  <text x="642" y="124" font-size="12">its own</text><text x="642" y="140" font-size="12">address space</text>
+  <text x="642" y="164" font-size="11" class="muted">same virtual</text><text x="642" y="178" font-size="11" class="muted">addresses mean</text>
+  <text x="642" y="192" font-size="11" class="muted">different memory</text>
+  <rect x="764" y="108" width="110" height="24" rx="12" fill="var(--wait)" opacity=".8"/>
+  <rect x="764" y="140" width="110" height="24" rx="12" fill="var(--wait)" opacity=".8"/>
+  <text x="632" y="262" font-size="12" class="muted">On the Vita, the system mostly runs</text>
+  <text x="632" y="278" font-size="12" class="muted">on the 4th core; the game gets 3.</text>
+</svg>
+<p class="cap">On the Vita the game is a single process. In the recompiled build, that whole guest process becomes
+<b>one region inside the host process</b>: <code>nova</code> reserves a flat 4 GiB block, maps the eboot and
+modules at their original guest addresses, and turns each guest pointer into <code>base + addr</code>. Guest kernel
+objects (semaphores, event flags) become host objects in <code>hle_kernel.c</code>.</p>
+</div>
+
+<!-- ───────────────────────── 2. THREAD ───────────────────────── -->
+<h2><span class="n">2</span>Thread: a flow of execution the kernel schedules</h2>
+<p>A thread has its own <b>registers, stack and TLS</b>, but shares everything else in its process. The
+<b>kernel</b> decides which thread runs on which core and can interrupt (preempt) a thread at any instruction.
+This is where the Vita and macOS differ most: the Vita has 3 cores for the game and schedules by <b>strict
+priority</b> (the most urgent ready thread that is allowed on a core always runs), while macOS has many cores and
+shares time fairly, treating priority as a hint.</p>
+
+<div class="card">
+  <div class="tabs" id="schedTabs">
+    <button data-mode="vita" class="on">Vita: 3 cores, strict priority</button>
+    <button data-mode="mac">macOS (M1): 8 cores, every ready thread runs</button>
+  </div>
+  <svg id="sched" viewBox="0 0 900 360" role="img" aria-label="Thread schedule timeline"></svg>
+  <div class="legend" id="schedLegend"></div>
+  <p class="cap" id="schedCap"></p>
+</div>
+
+<!-- ───────────────────────── 3. FIBER ───────────────────────── -->
+<h2><span class="n">3</span>Fiber: a stack the program switches to itself</h2>
+<p>A fiber is a <b>stack plus a saved set of registers</b>, nothing more. The kernel doesn't know about it, and
+nothing preempts it: a thread jumps into a fiber with <code>sceFiberRun</code>, and the fiber gives control back
+when it decides to (<code>sceFiberReturnToThread</code> or <code>sceFiberSwitch</code>). Because the fiber's stack
+survives while it is parked, a fiber can stop <b>in the middle of a deeply nested call</b> and continue later,
+even on another thread. Nova's <code>TaskSystem_Tick</code> runs its long-lived tasks this way.</p>
+
+<div class="card">
+  <div class="stage">
+    <div class="col" id="colMain"></div>
+    <div class="col" id="colAska"></div>
+    <div class="col"><h4>Parked fibers</h4><div class="sub">stack kept alive, not running anywhere</div><div id="parked"></div></div>
+  </div>
+  <div class="step-cap" id="stepCap"></div>
+  <div class="controls">
+    <button id="prev">← Back</button><button id="next">Next →</button><button id="reset">Restart</button>
+    <span class="pos" id="pos"></span>
+  </div>
+</div>
+
+<!-- ───────────────────────── 4. RECOMPILER ───────────────────────── -->
+<h2><span class="n">4</span>The recompiler's problem: every fiber needs two stacks</h2>
+<p>An emulator's interpreter can switch fibers by swapping the guest registers and guest <code>sp</code>, since
+its own host stack is the same no matter which guest code runs. A static recompiler can't: each guest function is
+a native C function, so a guest call chain is also a chain of <b>real host stack frames</b>. To park a fiber in the
+middle of <code>WaitForData</code>, those host frames have to stay alive too. <code>hle_fiber.c</code> therefore
+gives every SceFiber this bundle:</p>
+
+<div class="card">
+<svg viewBox="0 0 900 380" role="img" aria-label="Per-fiber state in the recompiler">
+  <defs>
+    <marker id="ar2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="var(--accent)"/></marker>
+  </defs>
+  <rect x="10" y="10" width="880" height="360" rx="14" fill="none" stroke="var(--c1)" stroke-width="2" stroke-dasharray="6 4"/>
+  <text x="28" y="36" font-weight="700" font-size="16">One SceFiber, as the runtime holds it</text>
+
+  <!-- host stack -->
+  <text x="40" y="72" font-weight="600" font-size="14">Host stack</text>
+  <text x="40" y="90" font-size="12" class="muted">8 MiB mmap, committed lazily</text>
+  <g font-size="12" class="mono">
+    <rect x="40" y="100" width="250" height="30" rx="4" fill="var(--c0)" opacity=".2" stroke="var(--c0)"/>
+    <text x="50" y="120" class="mono">f_81xxxxxx  WaitForData</text>
+    <rect x="40" y="134" width="250" height="30" rx="4" fill="var(--c0)" opacity=".2" stroke="var(--c0)"/>
+    <text x="50" y="154" class="mono">f_81xxxxxx  ReadFile</text>
+    <rect x="40" y="168" width="250" height="30" rx="4" fill="var(--c0)" opacity=".2" stroke="var(--c0)"/>
+    <text x="50" y="188" class="mono">f_81xxxxxx  LoadTask::Run</text>
+    <rect x="40" y="202" width="250" height="30" rx="4" fill="var(--c0)" opacity=".2" stroke="var(--c0)"/>
+    <text x="50" y="222" class="mono">fiber entry trampoline</text>
+  </g>
+  <text x="40" y="256" font-size="12" class="muted">native C frames from lift.py;</text>
+  <text x="40" y="272" font-size="12" class="muted">each one holds a <tspan class="mono">Cpu *</tspan></text>
+
+  <!-- Cpu -->
+  <rect x="350" y="100" width="200" height="132" rx="8" fill="var(--c3)" opacity=".15" stroke="var(--c3)"/>
+  <text x="365" y="72" font-weight="600" font-size="14">Its own Cpu</text>
+  <text x="365" y="90" font-size="12" class="muted">guest register file</text>
+  <g font-size="12">
+    <text x="365" y="126" class="mono">r0 … r12, lr, pc</text>
+    <text x="365" y="148" class="mono">r13 = guest sp ─────</text>
+    <text x="365" y="170" class="mono">d0 … d31 (VFP/NEON)</text>
+    <text x="365" y="192" class="mono">APSR, FPSCR</text>
+    <text x="365" y="214" class="mono">TPIDRURO (TLS)</text>
+  </g>
+  <path d="M292,150 C320,150 320,150 348,150" stroke="var(--accent)" fill="none" marker-end="url(#ar2)" stroke-width="1.5"/>
+  <path d="M292,184 C325,184 325,160 348,160" stroke="var(--accent)" fill="none" marker-end="url(#ar2)" stroke-width="1.5"/>
+
+  <!-- guest stack -->
+  <text x="620" y="72" font-weight="600" font-size="14">Guest stack</text>
+  <text x="620" y="90" font-size="12" class="muted">in guest memory, from the game's allocator</text>
+  <g font-size="12">
+    <rect x="620" y="100" width="240" height="132" rx="4" fill="var(--c2)" opacity=".15" stroke="var(--c2)"/>
+    <text x="632" y="124">ARM frames: saved r4–r11, lr,</text>
+    <text x="632" y="142">locals the game spilled,</text>
+    <text x="632" y="160">arguments past r3</text>
+    <text x="632" y="196" class="muted" font-size="11">what the guest code itself sees</text>
+    <text x="632" y="214" class="muted" font-size="11">and addresses</text>
+  </g>
+  <path d="M520,144 C570,144 580,130 618,130" stroke="var(--accent)" fill="none" marker-end="url(#ar2)" stroke-width="1.5"/>
+
+  <!-- host ctx -->
+  <rect x="40" y="296" width="510" height="56" rx="8" fill="var(--c4)" opacity=".13" stroke="var(--c4)"/>
+  <text x="56" y="318" font-weight="600" font-size="14">Saved host context</text>
+  <text x="56" y="338" font-size="12" class="mono">x19–x30, sp, d8–d15  →  fib_switch() swaps these (~60 ns round trip)</text>
+  <text x="600" y="316" font-size="12" class="muted">AAPCS64 says a call may clobber</text>
+  <text x="600" y="332" font-size="12" class="muted">everything else, so these callee-saved</text>
+  <text x="600" y="348" font-size="12" class="muted">registers are the whole host state.</text>
+</svg>
+<p class="cap">Why the fiber has its <b>own</b> <code>Cpu</code> rather than borrowing its thread's: the parked host
+frames keep a pointer to the <code>Cpu</code> they were called with. If an <code>Aska</code> worker resumes a fiber
+that the main thread parked (step 6 above), those frames must find the same registers, not the worker's. For the
+same reason the guest <code>setjmp</code> records live in a global table keyed by the jmp_buf address, not a
+per-thread one: a fiber can carry its setjmp frames to another thread.</p>
+</div>
+
+<!-- ───────────────────────── 5. TABLE ───────────────────────── -->
+<h2><span class="n">5</span>Side by side</h2>
+<div class="card">
+<table>
+  <tr><th></th><th>Process</th><th>Thread</th><th>Fiber</th></tr>
+  <tr><td>What it is</td><td>Address space + owned resources</td><td>Registers + stack + TLS, scheduled by the kernel</td><td>Stack + saved registers, switched by the program</td></tr>
+  <tr><td>Shares memory with</td><td>Nobody (MMU-isolated)</td><td>Every thread in its process</td><td>Everything its thread can see</td></tr>
+  <tr><td>Who decides when it runs</td><td>(its threads do)</td><td>Kernel scheduler, preemptive</td><td>The program, cooperatively</td></tr>
+  <tr><td>Can be interrupted</td><td>—</td><td>Anywhere, at any instruction</td><td>Only where it calls Switch / ReturnToThread</td></tr>
+  <tr><td>Runs in parallel</td><td>Yes</td><td>Yes, one per core</td><td>No: a fiber runs only on the thread that switched to it</td></tr>
+  <tr><td>Switch cost (rough)</td><td>Kernel switch + address-space change</td><td>Kernel switch, a few µs</td><td>Plain function-call cost; ~60 ns here (<code>fiber_test.sh</code>)</td></tr>
+  <tr><td>Vita API</td><td><code>SceProcessmgr</code></td><td><code>sceKernelCreateThread</code> (priority, affinity mask)</td><td><code>sceFiberRun</code> / <code>Switch</code> / <code>ReturnToThread</code></td></tr>
+  <tr><td>In the recompiler</td><td>A 4 GiB guest region inside the <code>nova</code> process</td><td>One host pthread per guest thread; priority and affinity recorded, not enforced</td><td>Host stack + <code>Cpu</code> + <code>fib_switch</code> (<code>hle_fiber.c</code>)</td></tr>
+</table>
+</div>
+
+</main>
+
+<script>
+/* ───────────── thread scheduler simulation ───────────── */
+const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+// rank: lower = more urgent (as on the Vita). aff: cores the thread may use on the Vita.
+const THREADS = [
+  { name: "VSync",            rank: 1, aff: [0,1,2], run: 1, block: 7, off: 0 },
+  { name: "CRI Atom audio",   rank: 2, aff: [2],     run: 2, block: 5, off: 1 },
+  { name: "RenderCallBack",   rank: 3, aff: [1],     run: 4, block: 4, off: 2 },
+  { name: "main (tick)",      rank: 4, aff: [0],     run: 7, block: 2, off: 0 },
+  { name: "Aska worker 1",    rank: 6, aff: [0,1,2], run: 5, block: 3, off: 1 },
+  { name: "Aska worker 2",    rank: 6, aff: [0,1,2], run: 5, block: 3, off: 2 },
+  { name: "Aska worker 3",    rank: 6, aff: [0,1,2], run: 5, block: 3, off: 3 },
+  { name: "CRI FS loader",    rank: 7, aff: [0,1,2], run: 9, block: 6, off: 4 },
+];
+const T = 72;
+
+function simulate(mode) {
+  const ncores = mode === "vita" ? 3 : 8;
+  const st = THREADS.map(t => ({ left: 0, sleep: t.off }));
+  const grid = THREADS.map(() => []);           // per thread per tick: {k:'run',core} | {k:'wait'} | {k:'block'}
+  const conc = [];
+  for (let tick = 0; tick < T; tick++) {
+    // wake-ups: a blocked thread whose sleep ran out becomes ready with a fresh burst
+    st.forEach((s, i) => { if (s.left === 0) { if (s.sleep > 0) s.sleep--; if (s.sleep === 0) s.left = THREADS[i].run; } });
+    const ready = st.map((s, i) => i).filter(i => st[i].left > 0)
+                    .sort((a, b) => THREADS[a].rank - THREADS[b].rank || a - b);
+    const coreOf = {};
+    const used = new Set();
+    for (const i of ready) {
+      const allowed = mode === "vita" ? THREADS[i].aff : [...Array(ncores).keys()];
+      const c = allowed.find(c => !used.has(c));
+      if (c !== undefined) { used.add(c); coreOf[i] = c; }
+    }
+    conc.push(used.size);
+    st.forEach((s, i) => {
+      if (coreOf[i] !== undefined) {
+        grid[i].push({ k: "run", core: coreOf[i] });
+        if (--s.left === 0) s.sleep = THREADS[i].block;
+      } else if (s.left > 0) grid[i].push({ k: "wait" });
+      else grid[i].push({ k: "block" });
+    });
+  }
+  return { grid, conc, ncores };
+}
+
+function drawSched(mode) {
+  const svg = document.getElementById("sched");
+  const { grid, conc, ncores } = simulate(mode);
+  const L = 150, W = 900 - L - 14, rowH = 30, top = 24, cw = W / T;
+  const cores = ["--c0","--c1","--c2","--c3","--c4","--c5","--c6","--c7"].map(css);
+  let s = `<text x="${L}" y="14" font-size="11" class="muted">time →</text>`;
+  THREADS.forEach((t, i) => {
+    const y = top + i * rowH;
+    s += `<text x="${L - 10}" y="${y + 19}" font-size="12" text-anchor="end">${t.name}</text>`;
+    s += `<line x1="${L}" x2="${L + W}" y1="${y + rowH - 1}" y2="${y + rowH - 1}" stroke="${css("--line")}" stroke-width=".5"/>`;
+    grid[i].forEach((g, x) => {
+      const gx = L + x * cw;
+      if (g.k === "run") s += `<rect x="${gx}" y="${y + 5}" width="${cw + .4}" height="${rowH - 10}" fill="${cores[g.core]}"/>`;
+      else if (g.k === "wait") s += `<rect x="${gx}" y="${y + 11}" width="${cw + .4}" height="${rowH - 22}" fill="${css("--wait")}"/>`;
+    });
+  });
+  // concurrency row
+  const y0 = top + THREADS.length * rowH + 18;
+  s += `<text x="${L - 10}" y="${y0 + 22}" font-size="12" text-anchor="end">running at once</text>`;
+  const maxH = 44;
+  conc.forEach((c, x) => {
+    const h = maxH * c / 8;
+    s += `<rect x="${L + x * cw + .5}" y="${y0 + maxH - h}" width="${cw - 1}" height="${h}" fill="${css("--accent")}" opacity=".75"/>`;
+  });
+  s += `<line x1="${L}" x2="${L + W}" y1="${y0 + maxH - maxH * 3 / 8}" y2="${y0 + maxH - maxH * 3 / 8}" stroke="${css("--wall")}" stroke-dasharray="4 3"/>`;
+  s += `<text x="${L + W}" y="${y0 + maxH - maxH * 3 / 8 - 4}" font-size="11" text-anchor="end" style="fill:${css("--wall")}">3 (Vita limit)</text>`;
+  svg.innerHTML = s;
+
+  const leg = document.getElementById("schedLegend");
+  leg.innerHTML = [...Array(ncores).keys()].map(c => `<span style="--sw:${cores[c]}">core ${c}</span>`).join("")
+    + `<span style="--sw:${css("--wait")}">ready, waiting for a core</span>`
+    + `<span style="--sw:transparent;border:0">blank: blocked (sleeping, waiting on a sema)</span>`;
+  const maxc = Math.max(...conc);
+  document.getElementById("schedCap").innerHTML = mode === "vita"
+    ? `Same eight threads, same work. With only 3 cores, the low-priority threads (workers, loader) sit in grey until
+       the urgent ones block, and <code>main</code>, RenderCallBack and the audio thread never leave the core their
+       affinity mask names. At most 3 threads run at once, and which ones is predictable from priorities.
+       Code can (knowingly or not) rely on that.`
+    : `On the Mac every ready thread gets a core at once (up to ${maxc} here), there is no grey, and the
+       interleavings are ones the Vita could never produce: two workers and the loader really running
+       simultaneously with <code>main</code>. The runtime records the Vita priorities and affinity masks but lets
+       the macOS scheduler decide, so a race that was latent on 3 cores can show up here. (Real M1 cores are also
+       ~10× faster, ignored in this picture.)`;
+}
+document.querySelectorAll("#schedTabs button").forEach(b => b.onclick = () => {
+  document.querySelectorAll("#schedTabs button").forEach(x => x.classList.toggle("on", x === b));
+  drawSched(b.dataset.mode);
+});
+
+/* ───────────── fiber stepper ───────────── */
+const MAIN = ["main", "NovaApplication_Run", "TaskSystem_Tick"];
+const ASKA = ["Aska thread entry", "Worker loop", "TaskSystem job"];
+const FA = "var(--c1)", FB = "var(--c4)", TM = "var(--c0)", TA = "var(--c2)";
+const steps = [
+  { main: { own: MAIN }, aska: { own: ASKA.slice(0, 2), note: "waiting for work" },
+    fibers: { A: ["LoadTask entry"], B: ["EnemyAITask entry"] },
+    cap: `Two fibers exist: <b>A</b> (a loading task) and <b>B</b> (an AI task). Right now each is just a small stack
+          and a saved register set. Nothing runs them; the main thread is inside <code>TaskSystem_Tick</code>.` },
+  { main: { own: [...MAIN, "Fiber_SwitchTo", "sceFiberRun"], on: "A", frames: ["LoadTask entry", "LoadTask::Run", "ReadFile"] },
+    aska: { own: ASKA.slice(0, 2), note: "waiting for work" },
+    fibers: { B: ["EnemyAITask entry"] },
+    cap: `The tick reaches A's phase and calls <code>sceFiberRun(A)</code>. The CPU's stack pointer now points into
+          <b>A's stack</b>; the main thread's own stack is frozen at the <code>sceFiberRun</code> call. A runs normal
+          code: it calls <code>Run</code>, which calls <code>ReadFile</code>.` },
+  { main: { own: MAIN }, aska: { own: ASKA.slice(0, 2), note: "waiting for work" },
+    fibers: { A: ["LoadTask entry", "LoadTask::Run", "ReadFile", "WaitForData", "sceFiberReturnToThread"], B: ["EnemyAITask entry"] },
+    cap: `The data isn't loaded yet. Deep inside <code>WaitForData</code>, A calls <code>sceFiberReturnToThread</code>.
+          A is parked <b>with five live frames</b>: it has stopped in the middle of a function and will pick up from
+          exactly there. The main thread continues the tick as if <code>sceFiberRun</code> had returned.` },
+  { main: { own: [...MAIN, "Fiber_SwitchTo", "sceFiberRun"], on: "B", frames: ["EnemyAITask entry", "EnemyAI::Update", "PathFind"] },
+    aska: { own: ASKA.slice(0, 2), note: "waiting for work" },
+    fibers: { A: ["LoadTask entry", "LoadTask::Run", "ReadFile", "WaitForData", "sceFiberReturnToThread"] },
+    cap: `Same thread, next task: the main thread runs fiber B. No kernel call, no other core involved. Switching is
+          about as cheap as a function call, which is why a job system can afford hundreds of switches per frame.` },
+  { main: { own: MAIN }, aska: { own: ASKA.slice(0, 2), note: "waiting for work" },
+    fibers: { A: ["LoadTask entry", "LoadTask::Run", "ReadFile", "WaitForData", "sceFiberReturnToThread"],
+              B: ["EnemyAITask entry", "EnemyAI::Update", "sceFiberReturnToThread"] },
+    cap: `B yields for this frame too. Both fibers are parked. Meanwhile the file system thread finishes loading A's
+          data and pushes A onto the lock-free ready ring.` },
+  { main: { own: MAIN, note: "busy with other phases" },
+    aska: { own: [...ASKA, "Fiber_SwitchTo", "sceFiberRun"], on: "A",
+            frames: ["LoadTask entry", "LoadTask::Run", "ReadFile", "WaitForData"] },
+    fibers: { B: ["EnemyAITask entry", "EnemyAI::Update", "sceFiberReturnToThread"] },
+    cap: `An <b>Aska worker</b> pops A from the ready ring and switches to it. A resumes inside
+          <code>WaitForData</code>, on a <b>different thread</b> from the one that parked it. A's frames don't know or
+          care: they live on A's stack. (In the recompiler, this is the step that forces each fiber to carry its own
+          <code>Cpu</code>; see section 4.)` },
+  { main: { own: MAIN, note: "busy with other phases" },
+    aska: { own: [...ASKA, "Fiber_SwitchTo", "sceFiberRun"], on: "A",
+            frames: ["LoadTask entry", "LoadTask::Run", "ParseModel"] },
+    fibers: { B: ["EnemyAITask entry", "EnemyAI::Update", "sceFiberReturnToThread"] },
+    cap: `<code>WaitForData</code> and <code>ReadFile</code> return normally and A moves on to parsing. To A's code it
+          looked like an ordinary blocking call; the scheduling happened entirely in user code, between the fibers
+          and the TaskSystem.` },
+];
+let cur = 0, prevState = null;
+
+function frameList(frames, color, isTopActive, prevFrames) {
+  return frames.slice().reverse().map((f, i) => {
+    const depth = frames.length - 1 - i;
+    const isNew = prevFrames && (prevFrames.length <= depth || prevFrames[depth] !== f);
+    return `<div class="frame${i === 0 && isTopActive ? " top" : ""}${isNew ? " new" : ""}" style="--fc:${color}">${f}</div>`;
+  }).join("");
+}
+function prevFramesOf(key, fib) {
+  if (!prevState) return null;
+  for (const th of ["main", "aska"]) if (prevState[th].on === fib) return prevState[th].frames;
+  return prevState.fibers[fib] || null;
+}
+function threadCol(key, title, color) {
+  const t = steps[cur][key];
+  const fc = t.on === "A" ? FA : FB;
+  let h = `<h4>Thread: ${title}</h4><div class="sub">${t.on ? `running <b>fiber ${t.on}</b>` : (t.note || "running its own code")}</div>`;
+  if (t.on) {
+    h += `<div class="label">fiber ${t.on}'s stack (sp is here)</div>`;
+    h += `<div class="stack" style="border-color:${fc}">${frameList(t.frames, fc, true, prevFramesOf(key, t.on))}</div>`;
+    h += `<div class="label">thread's own stack (frozen)</div>`;
+    h += `<div class="stack dim">${frameList(t.own, color, false, null)}</div>`;
+  } else {
+    h += `<div class="label">thread's own stack${t.note === "waiting for work" ? " (blocked)" : " (sp is here)"}</div>`;
+    h += `<div class="stack" style="border-color:${t.note === "waiting for work" ? "var(--line)" : color}">${frameList(t.own, color, t.note !== "waiting for work", null)}</div>`;
+  }
+  return h;
+}
+function drawStep() {
+  const s = steps[cur];
+  document.getElementById("colMain").innerHTML = threadCol("main", "main", TM);
+  document.getElementById("colAska").innerHTML = threadCol("aska", "Aska worker", TA);
+  document.getElementById("parked").innerHTML = Object.keys(s.fibers).length
+    ? Object.entries(s.fibers).map(([k, fr]) =>
+        `<div class="parked"><div class="t">Fiber ${k}</div><div class="stack" style="border-style:dashed">${frameList(fr, k === "A" ? FA : FB, false, prevFramesOf(null, k))}</div></div>`).join("")
+    : `<div class="cap">none</div>`;
+  document.getElementById("stepCap").innerHTML = s.cap;
+  document.getElementById("pos").textContent = `step ${cur + 1} of ${steps.length}`;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === steps.length - 1;
+  prevState = s;
+}
+document.getElementById("next").onclick = () => { if (cur < steps.length - 1) { cur++; drawStep(); } };
+document.getElementById("prev").onclick = () => { if (cur > 0) { prevState = null; cur--; drawStep(); } };
+document.getElementById("reset").onclick = () => { prevState = null; cur = 0; drawStep(); };
+document.addEventListener("keydown", e => {
+  if (e.key === "ArrowRight") document.getElementById("next").click();
+  if (e.key === "ArrowLeft") document.getElementById("prev").click();
+});
+
+drawSched("vita");
+drawStep();
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () =>
+  drawSched(document.querySelector("#schedTabs .on").dataset.mode));
+</script>
+</body>
+</html>

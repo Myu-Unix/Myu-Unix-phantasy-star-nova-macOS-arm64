@@ -25,6 +25,8 @@
 #include "gxm_vk.h"
 #include "menu.h"
 #include "settings.h"
+#include "stream.h"
+#include "motion.h"
 #include <ctype.h>
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
@@ -43,6 +45,10 @@ static struct {
     VkImage fbimg; VkDeviceMemory fbmem; uint32_t fbw, fbh; int fb_init;
     int shared;                         /* device and queue belong to the GXM backend (gxm_vk_init_shared) */
     int gpu_frame; uint32_t gpu_w, gpu_h;   /* the last frame came from the backend's image, at this size */
+    /* NOVA_STREAM (stream.c): fbimg scaled into stimg, copied into the mapped stbuf; published after the next fence wait */
+    int streaming, st_pending, st_init;
+    VkImage stimg; VkDeviceMemory stimg_mem; VkBuffer stbuf; VkDeviceMemory stbuf_mem; void *st_ptr;
+    int motion_on; Motion motion;       /* the pad's gyro + accelerometer, on while a stream client is connected */
 } PV;
 #define QLOCK()   do { if (PV.shared) gxm_vk_queue_lock(); } while (0)
 #define QUNLOCK() do { if (PV.shared) gxm_vk_queue_unlock(); } while (0)
@@ -352,6 +358,26 @@ device_done:;
     menu_attach(&mv);                           /* the swapchain part comes from create_swapchain */
     create_swapchain();
     create_fb_image(960, 544);
+    if ((PV.streaming = stream_init())) {
+        VkImageCreateInfo ii = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
+            .format = VK_FORMAT_R8G8B8A8_UNORM, .extent = { STREAM_W, STREAM_H, 1 }, .mipLevels = 1, .arrayLayers = 1,
+            .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+            .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED };
+        VKCHECK(vkCreateImage(PV.dev, &ii, 0, &PV.stimg));
+        vkGetImageMemoryRequirements(PV.dev, PV.stimg, &mr);
+        ai = (VkMemoryAllocateInfo){ .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size,
+            .memoryTypeIndex = mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) };
+        VKCHECK(vkAllocateMemory(PV.dev, &ai, 0, &PV.stimg_mem));
+        VKCHECK(vkBindImageMemory(PV.dev, PV.stimg, PV.stimg_mem, 0));
+        VkBufferCreateInfo sb = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = STREAM_W * STREAM_H * 4, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT };
+        VKCHECK(vkCreateBuffer(PV.dev, &sb, 0, &PV.stbuf));
+        vkGetBufferMemoryRequirements(PV.dev, PV.stbuf, &mr);
+        ai = (VkMemoryAllocateInfo){ .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size,
+            .memoryTypeIndex = mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) };
+        VKCHECK(vkAllocateMemory(PV.dev, &ai, 0, &PV.stbuf_mem));
+        VKCHECK(vkBindBufferMemory(PV.dev, PV.stbuf, PV.stbuf_mem, 0));
+        VKCHECK(vkMapMemory(PV.dev, PV.stbuf_mem, 0, VK_WHOLE_SIZE, 0, &PV.st_ptr));
+    }
 }
 
 static void barrier(VkImage img, VkImageLayout from, VkImageLayout to, VkAccessFlags sa, VkAccessFlags da) {
@@ -483,6 +509,10 @@ static void overlay_draw(uint8_t *px, uint32_t w, uint32_t h, float sc) {
 static int present_frame(void) {
     DisplayFb fb; display_get_fb(&fb);
     VKCHECK(vkWaitForFences(PV.dev, 1, &PV.fence, VK_TRUE, UINT64_MAX));
+    if (PV.st_pending) {                        /* last frame's readback, with the pad's orientation */
+        stream_publish(PV.st_ptr, STREAM_W, STREAM_H, PV.motion_on && PV.motion.valid ? PV.motion.q : 0);
+        PV.st_pending = 0;
+    }
     uint32_t idx;
     VkResult r = vkAcquireNextImageKHR(PV.dev, PV.sc, UINT64_MAX, PV.acq, VK_NULL_HANDLE, &idx);
     if (r == VK_ERROR_OUT_OF_DATE_KHR) return 0;
@@ -547,6 +577,20 @@ static int present_frame(void) {
         VkImageBlit bl = { .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .srcOffsets = { { 0, 0, 0 }, { (int32_t)srcw, (int32_t)srch, 1 } },
             .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .dstOffsets = { { ox, oy, 0 }, { ox + dw, oy + dh, 1 } } };
         vkCmdBlitImage(PV.cb, PV.fbimg, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, sw, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, VK_FILTER_LINEAR);
+        if (PV.streaming && stream_wanted()) {     /* NOVA_STREAM: the same picture at STREAM_W x STREAM_H, read back */
+            barrier(PV.stimg, PV.st_init ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+            VkImageBlit sbl = { .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .srcOffsets = { { 0, 0, 0 }, { (int32_t)srcw, (int32_t)srch, 1 } },
+                .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .dstOffsets = { { 0, 0, 0 }, { STREAM_W, STREAM_H, 1 } } };
+            vkCmdBlitImage(PV.cb, PV.fbimg, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, PV.stimg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &sbl, VK_FILTER_LINEAR);
+            barrier(PV.stimg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+            PV.st_init = 1;
+            VkBufferImageCopy rc = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageExtent = { STREAM_W, STREAM_H, 1 } };
+            vkCmdCopyImageToBuffer(PV.cb, PV.stimg, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, PV.stbuf, 1, &rc);
+            VkMemoryBarrier hb = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT };
+            vkCmdPipelineBarrier(PV.cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &hb, 0, 0, 0, 0);
+            PV.st_pending = 1;
+        }
     }
     if (!menu_record(PV.cb, idx))               /* the menu's render pass ends in PRESENT_SRC itself */
         barrier(sw, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_ACCESS_TRANSFER_WRITE_BIT, 0);
@@ -615,6 +659,7 @@ static void update_input(void) {
             s.touch[0].x = (uint16_t)(px * 2); s.touch[0].y = (uint16_t)(py * 2);
         }
     }
+    if (PV.streaming) stream_merge_input(&s);   /* a page's gamepad (NOVA_STREAM, POST /input) */
     pthread_mutex_lock(&in_m); in_state = s; pthread_mutex_unlock(&in_m);
 }
 
@@ -629,12 +674,28 @@ void present_set_fullscreen(int on) {
 }
 int present_shares_device(void) { return PV.shared; }
 
+/* NOVA_STREAM: the pad's motion sensors run only while a page is watching (they cost battery and USB/BT traffic) */
+static void motion_update(void) {
+    int want = PV.streaming && pad && stream_wanted() &&
+               SDL_GamepadHasSensor(pad, SDL_SENSOR_GYRO) && SDL_GamepadHasSensor(pad, SDL_SENSOR_ACCEL);
+    if (want == PV.motion_on) return;
+    if (pad) {
+        SDL_SetGamepadSensorEnabled(pad, SDL_SENSOR_GYRO, want);
+        SDL_SetGamepadSensorEnabled(pad, SDL_SENSOR_ACCEL, want);
+    }
+    motion_reset(&PV.motion);
+    PV.motion_on = want;
+    rt_log("stream: gamepad motion sensors %s", want ? "on" : "off");
+}
+
 /* ------------------------------------------------------------------ main loop (process main thread) */
 static void *join_main(void *arg) { pthread_join(((GThread *)arg)->host, 0); exit(0); }
 
 void present_main(GThread *guest_main) {
     if (getenv("NOVA_HEADLESS")) { pthread_join(guest_main->host, 0); return; }
     pthread_t j; pthread_create(&j, 0, join_main, guest_main);
+    /* NOVA_STREAM: the page is in front, so keep reading the pad (buttons, sensors) while this window is not */
+    { const char *e = getenv("NOVA_STREAM"); if (e && *e && *e != '0') SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1"); }
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) rt_fatal(0, "SDL_Init: %s", SDL_GetError());
     if (!SDL_Vulkan_LoadLibrary("/opt/homebrew/lib/libMoltenVK.dylib") && !SDL_Vulkan_LoadLibrary(0))
         rt_fatal(0, "SDL_Vulkan_LoadLibrary: %s", SDL_GetError());
@@ -650,7 +711,17 @@ void present_main(GThread *guest_main) {
         while (SDL_PollEvent(&e)) {
             if (e.type == SDL_EVENT_QUIT) { rt_log("window closed"); QLOCK(); vkDeviceWaitIdle(PV.dev); _exit(0); }
             menu_event(&e);
-            if (e.type == SDL_EVENT_GAMEPAD_ADDED && !pad) pad = SDL_OpenGamepad(e.gdevice.which);
+            if (e.type == SDL_EVENT_GAMEPAD_ADDED && !pad) {
+                pad = SDL_OpenGamepad(e.gdevice.which);
+                if (pad) rt_log("gamepad: %s%s", SDL_GetGamepadName(pad), SDL_GamepadHasSensor(pad, SDL_SENSOR_GYRO) ? " (gyro)" : "");
+            }
+            if (e.type == SDL_EVENT_GAMEPAD_REMOVED && pad && e.gdevice.which == SDL_GetGamepadID(pad)) {
+                SDL_CloseGamepad(pad); pad = 0; PV.motion_on = 0; rt_log("gamepad removed");
+            }
+            if (e.type == SDL_EVENT_GAMEPAD_SENSOR_UPDATE && PV.motion_on) {
+                if (e.gsensor.sensor == SDL_SENSOR_GYRO) motion_gyro(&PV.motion, e.gsensor.data, e.gsensor.sensor_timestamp);
+                else if (e.gsensor.sensor == SDL_SENSOR_ACCEL) motion_accel(&PV.motion, e.gsensor.data, e.gsensor.sensor_timestamp);
+            }
             if (e.type == SDL_EVENT_KEY_DOWN && e.key.scancode == SDL_SCANCODE_F3 && !e.key.repeat) {
                 menu_toggle();
                 rt_log("settings menu %s (F3)", menu_visible() ? "open" : "closed");
@@ -662,6 +733,7 @@ void present_main(GThread *guest_main) {
         }
         text_sync();
         update_input();
+        motion_update();
         {   /* NOVA_INPUT menu steps (fired on the guest thread, applied here) */
             static int menu_done, fs_done;
             pthread_mutex_lock(&in_m); int req = SC.menu_req, fs = SC.fs_req; pthread_mutex_unlock(&in_m);
